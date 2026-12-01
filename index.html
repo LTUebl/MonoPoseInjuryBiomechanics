@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Single-Camera Pose &amp; MuJoCo Biomechanics Analyzer — LTU EBL</title>
+
+  <!-- Google Fonts: Inter & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- KaTeX v0.16.9 -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+
+  <!-- Chart.js v4.4.1 UMD -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+  <!-- jsPDF v2.5.1 UMD -->
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+
+  <!-- ES Module Import Map: Three.js r160 & MuJoCo WASM 0.0.7 -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+        "mujoco-js": "https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js"
+      }
+    }
+  </script>
+
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Sticky LTU Experimental Biomechanics Laboratory Header -->
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <a href="https://ltuebl.github.io/" target="_blank" rel="noopener" class="logo-link" title="LTU Experimental Biomechanics Laboratory">
+          <img src="EBLlogo.png" alt="LTU Experimental Biomechanics Laboratory" class="ebl-logo" />
+        </a>
+        <div class="brand-text">
+          <h1>Single-Camera Pose &amp; MuJoCo Biomechanics Analyzer</h1>
+          <p class="brand-subtitle">
+            Lawrence Technological University &middot; Experimental Biomechanics Laboratory (Dr. Eric G. Meyer)
+          </p>
+        </div>
+      </div>
+      <div class="header-badges">
+        <span class="pill-badge pill-primary">Open-Source Monocular CV + 3D Physics</span>
+        <span id="header-active-case-badge" class="pill-badge pill-muted">Loading Demo&hellip;</span>
+      </div>
+    </div>
+
+    <!-- 4-Tab Navigation -->
+    <nav class="tab-nav" aria-label="Workspace Sections">
+      <div class="tab-nav-inner">
+        <button class="tab-btn active" data-tab="input" type="button">
+          <span class="tab-num">1</span> Video Input &amp; Demo Cases
+        </button>
+        <button class="tab-btn" data-tab="studio" type="button">
+          <span class="tab-num">2</span> Pose &amp; 3D MuJoCo Studio
+        </button>
+        <button class="tab-btn" data-tab="diagnostics" type="button">
+          <span class="tab-num">3</span> Injury Mechanisms &amp; PTOA Map
+        </button>
+        <button class="tab-btn" data-tab="literature" type="button">
+          <span class="tab-num">4</span> 2024&ndash;2026 Pose &amp; Physics Literature
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <main class="app-main">
+    <!-- =================================================================== -->
+    <!-- TAB 1: VIDEO INPUT & DEMO CASES                                     -->
+    <!-- =================================================================== -->
+    <section id="tab-input" class="tab-panel active">
+      <div class="standards-banner">
+        <div class="banner-icon" aria-hidden="true">&#9878;</div>
+        <div class="banner-content">
+          <strong>Unified ISB / Grood &amp; Suntay Standard &amp; Meyer Lab Thresholds:</strong>
+          Knee (+ Flexion / &minus; Hyperextension, + Valgus, + ITR) &middot; Ankle (+ Dorsiflexion, + Inversion, + Internal Foot Rot) &middot;
+          Causal <strong>P2 (0&ndash;50 ms)</strong> rupture window separated from <strong>P3 (&gt;50 ms)</strong> post-rupture collapse &middot;
+          Knee limits: <strong>6.0 kN</strong> isolated TFC, <strong>3.7 kN</strong> combined TFC+VB (p=0.03), <strong>41 N&middot;m</strong> ITT, <strong>25.25 N&middot;m</strong> Myer KAM;
+          Ankle limit: <strong>71 N&middot;m</strong> 50% ER threshold.
+        </div>
+      </div>
+
+      <!-- 3 NFL Celebration Demo Cards -->
+      <section class="panel-section">
+        <div class="section-header">
+          <div>
+            <h2>Benchmark Jump-Landing Celebration Cases</h2>
+            <p class="section-sub">Instant precomputed MediaPipe-33 trajectories or live browser MediaPipe re-extraction on real NFL clips.</p>
+          </div>
+          <span class="badge-tag">3 Curated Cases &middot; 30 fps</span>
+        </div>
+        <div id="demo-cards-grid" class="demo-cards-grid">
+          <!-- Populated dynamically from data/demo_celebrations.json (with static fallback skeletons) -->
+          <div class="demo-card skeleton-card">Loading benchmark cases&hellip;</div>
+        </div>
+      </section>
+
+      <!-- Upload + Configuration Split -->
+      <div class="input-split-grid">
+        <!-- Upload Single-Camera Video Card -->
+        <section class="card upload-card">
+          <div class="card-header">
+            <h3>Upload Single-Camera Video</h3>
+            <span class="mono-pill">MP4 / MOV / WebM</span>
+          </div>
+          <p class="card-desc">
+            Drop an injury, drop-jump, or cutting clip below. Click the athlete on the preview frame to lock the persistent ROI tracker onto the target subject.
+          </p>
+
+          <div id="video-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload video file">
+            <input type="file" id="video-upload-input" accept="video/*" hidden />
+            <div class="dropzone-prompt">
+              <div class="dropzone-icon">&#127909;</div>
+              <div>
+                <strong>Drag &amp; drop a video file here</strong> or <span class="link-accent">browse local files</span>
+              </div>
+              <small>Processed 100% locally in your browser via MediaPipe PoseLandmarker + MuJoCo WASM</small>
+            </div>
+          </div>
+
+          <div class="preview-wrapper">
+            <div class="preview-toolbar">
+              <span id="upload-file-meta" class="mono-meta">Active clip: waiting for video&hellip;</span>
+              <div class="preview-actions">
+                <span id="target-lock-readout" class="mono-pill">Target: Auto Center</span>
+                <button id="btn-clear-lock" class="btn btn-sm btn-ghost" type="button">Clear Lock</button>
+              </div>
+            </div>
+            <div class="preview-canvas-wrap">
+              <canvas id="upload-preview-canvas" width="640" height="360"></canvas>
+              <div class="preview-hint">Click anywhere on the frame to lock ROI tracking onto the injured athlete</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Processing, Subject & Anatomical Configuration Panel -->
+        <section class="card config-card">
+          <div class="card-header">
+            <h3>Pipeline, Subject &amp; Anatomical Configuration</h3>
+            <span id="anatomy-tier-badge" class="pill-badge pill-info">Baseline Risk (1.00&times;)</span>
+          </div>
+
+          <div class="config-group">
+            <h4>1. Computer Vision &amp; Temporal Filtering</h4>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>Pose Model Variant</span>
+                <select id="cfg-model-variant">
+                  <option value="heavy" selected>Heavy (Highest 3D Accuracy)</option>
+                  <option value="full">Full (Balanced Speed)</option>
+                  <option value="lite">Lite (Fast Preview)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Camera View Orientation</span>
+                <select id="cfg-camera-view">
+                  <option value="oblique-sagittal" selected>Oblique-Sagittal</option>
+                  <option value="sagittal">Sagittal (Side)</option>
+                  <option value="oblique-frontal">Oblique-Frontal</option>
+                  <option value="frontal">Frontal (Coronal)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Butterworth Cutoff: <strong id="val-filter-cutoff" class="mono">6.0 Hz</strong></span>
+                <input id="cfg-filter-cutoff" type="range" min="3.0" max="10.0" step="0.5" value="6.0" />
+              </label>
+              <label class="field">
+                <span>Sample FPS</span>
+                <input id="cfg-sample-fps" type="number" min="15" max="120" step="1" value="30" />
+              </label>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="check-item">
+                <input id="cfg-use-one-euro" type="checkbox" checked />
+                <span>One-Euro Adaptive Filter (1&euro;)</span>
+              </label>
+              <label class="check-item">
+                <input id="cfg-use-bone-constraint" type="checkbox" checked />
+                <span>Median Segment-Length Invariance</span>
+              </label>
+            </div>
+
+            <div class="slowmo-box">
+              <div class="slowmo-row">
+                <label class="field flex-1">
+                  <span>Slow-Mo Calibration (Real-Time Speed): <strong id="val-slowmo" class="mono">0.70&times;</strong></span>
+                  <input id="cfg-slowmo" type="range" min="0.25" max="1.00" step="0.05" value="0.70" />
+                </label>
+                <button id="btn-apply-suggested-slowmo" class="btn btn-sm btn-secondary hidden" type="button">
+                  Apply Suggested
+                </button>
+              </div>
+              <div id="gravity-warning-banner" class="gravity-status ok">
+                Gravity check pending&hellip;
+              </div>
+            </div>
+          </div>
+
+          <div class="config-group">
+            <h4>2. Subject, Surface &amp; Footwear Parameters</h4>
+            <div class="form-grid-4">
+              <label class="field">
+                <span>Mass (kg)</span>
+                <input id="cfg-mass" type="number" min="40" max="180" step="1" value="109" />
+              </label>
+              <label class="field">
+                <span>Height (m)</span>
+                <input id="cfg-height" type="number" min="1.40" max="2.25" step="0.01" value="1.80" />
+              </label>
+              <label class="field">
+                <span>Injured Side</span>
+                <select id="cfg-injured-side">
+                  <option value="left" selected>Left</option>
+                  <option value="right">Right</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Playing Surface</span>
+                <select id="cfg-surface">
+                  <option value="fieldturf" selected>FieldTurf (118.3 N&middot;m)</option>
+                  <option value="astroplay">AstroPlay (111.8 N&middot;m)</option>
+                  <option value="natural_grass_sand">Natural Grass &mdash; Sand (95.9 N&middot;m)</option>
+                  <option value="natural_grass_native">Natural Grass &mdash; Native (83.1 N&middot;m)</option>
+                  <option value="turf_nylon_root">Turf PE + Nylon Root (93.9 N&middot;m)</option>
+                  <option value="hardwood_court">Hardwood Court (98.0 N&middot;m)</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="stiffness-block">
+              <label class="field">
+                <span>Shoe / Tape Rotational Stiffness (Button 2013): <strong id="val-shoe-stiff" class="mono">38.0 N&middot;m/deg</strong></span>
+                <input id="cfg-shoe-stiff" type="range" min="10" max="55" step="0.5" value="38.0" />
+              </label>
+              <div id="shoe-preset-pills" class="preset-pills">
+                <!-- Populated from SHOE_STIFFNESS_PRESETS -->
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="check-item">
+                <input id="cfg-pre-everted" type="checkbox" />
+                <span>Pre-Everted Ankle (~20&deg; subtalar unlocking)</span>
+              </label>
+              <label class="check-item">
+                <input id="cfg-direct-contact" type="checkbox" />
+                <span>Direct External Contact (K5 Modifier)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="config-group">
+            <h4>3. Anatomical Morphology Risk Multipliers (PTS / MTD / ACL CSA)</h4>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>PTS: <strong id="val-pts" class="mono">9.5&deg;</strong></span>
+                <input id="cfg-pts" type="range" min="4.0" max="16.0" step="0.5" value="9.5" />
+                <small>Baseline 9&deg; (+75% ACL force/+5&deg;)</small>
+              </label>
+              <label class="field">
+                <span>MTD: <strong id="val-mtd" class="mono">2.0 mm</strong></span>
+                <input id="cfg-mtd" type="range" min="1.0" max="3.5" step="0.1" value="2.0" />
+                <small>F 1.6 vs M 2.5 mm (1 mm&darr; &rarr; 3&times; odds)</small>
+              </label>
+              <label class="field">
+                <span>ACL CSA: <strong id="val-acl-csa" class="mono">36.0 mm&sup2;</strong></span>
+                <input id="cfg-acl-csa" type="range" min="20" max="45" step="0.5" value="36.0" />
+                <small>F 24.2 vs M 39.6 mm&sup2;</small>
+              </label>
+            </div>
+            <div id="anatomy-multiplier-summary" class="anatomy-readout">
+              Composite Morphology Multiplier: <strong>1.00&times;</strong>
+            </div>
+          </div>
+
+          <div class="action-footer">
+            <div class="action-buttons">
+              <button id="btn-extract-run" class="btn btn-primary btn-lg" type="button">
+                Extract Pose &amp; Run Physics
+              </button>
+              <button id="btn-recompute-params" class="btn btn-secondary" type="button" title="Re-run kinematics, MuJoCo physics, and injury scoring using current pose frames">
+                Recompute Kinematics &amp; Physics
+              </button>
+            </div>
+            <div class="progress-wrap">
+              <div class="progress-track">
+                <div id="process-progress-bar" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <div id="process-status-text" class="progress-label">Ready. Auto-loading Tulloch benchmark&hellip;</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: POSE & 3D MUJOCO PHYSICS STUDIO                              -->
+    <!-- =================================================================== -->
+    <section id="tab-studio" class="tab-panel">
+      <!-- Top KPI Strip -->
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label">Peak vGRF</span>
+          <strong id="kpi-vgrf" class="kpi-value">-- BW</strong>
+          <span class="kpi-sub">URL ~5.3 BW vs LFL ~3.9 BW</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Peak TFC</span>
+          <strong id="kpi-tfc" class="kpi-value">-- kN</strong>
+          <span class="kpi-sub">6.0 kN iso / 3.7 kN comb.</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Ext KAM</span>
+          <strong id="kpi-kam" class="kpi-value">-- N&middot;m</strong>
+          <span class="kpi-sub">Myer &gt;25.25 N&middot;m lab</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Ankle ER Torque</span>
+          <strong id="kpi-ankle-er" class="kpi-value">-- N&middot;m</strong>
+          <span class="kpi-sub">Meyer 50% thresh 71 N&middot;m</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">IC Knee Flex</span>
+          <strong id="kpi-ic-flex" class="kpi-value">--&deg;</strong>
+          <span class="kpi-sub">Stiff landing &lt; 30&deg;</span>
+        </div>
+        <div class="kpi-card kpi-wide">
+          <span class="kpi-label">Primary Mechanism</span>
+          <strong id="kpi-primary-mech" class="kpi-value kpi-text">--</strong>
+          <span id="kpi-primary-sub" class="kpi-sub">Score: --/100</span>
+        </div>
+        <div class="kpi-card kpi-engine">
+          <span class="kpi-label">Solver Engine</span>
+          <span id="physics-engine-badge" class="engine-badge engine-pending">Initializing&hellip;</span>
+          <span id="kpi-frame-rate" class="kpi-sub">500 Hz Contact Dynamics</span>
+        </div>
+      </div>
+
+      <!-- Dual Viewports -->
+      <div class="studio-viewports">
+        <!-- Left: 2D Video + Pose Overlay -->
+        <div class="viewport-card">
+          <div class="viewport-header">
+            <div class="viewport-title">
+              <h3>2D Monocular Video &amp; 13-Keypoint Pose Overlay</h3>
+              <span id="hud-phase-pill" class="phase-pill phase-p0">P0 Pre-IC</span>
+            </div>
+            <div class="viewport-legend">
+              <span class="leg-dot leg-inj"></span>Injured Limb
+              <span class="leg-dot leg-opp"></span>Contralateral
+              <span class="leg-dot leg-bos"></span>COM&ndash;BOS
+            </div>
+          </div>
+          <div class="video-canvas-stage">
+            <video id="studio-video" playsinline muted crossorigin="anonymous" preload="auto" class="hidden-video"></video>
+            <canvas id="pose-overlay-canvas" width="960" height="540"></canvas>
+            <div class="overlay-hud">
+              <div class="hud-chip">Knee Flex: <strong id="hud-knee-flex">--&deg;</strong></div>
+              <div class="hud-chip">Valgus (&Delta;IC): <strong id="hud-knee-valgus">--&deg;</strong></div>
+              <div class="hud-chip">Trunk: <strong id="hud-trunk">--&deg;</strong></div>
+              <div class="hud-chip">t<sub>rel IC</sub>: <strong id="hud-t-rel">-- ms</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: 3D MuJoCo Viewport -->
+        <div class="viewport-card">
+          <div class="viewport-header">
+            <div class="viewport-title">
+              <h3>3D MuJoCo Biomechanical Twin</h3>
+              <span id="three-surface-badge" class="mono-pill">FieldTurf</span>
+            </div>
+            <div class="camera-preset-group" role="group" aria-label="Camera Presets">
+              <button class="btn btn-xs btn-preset active" data-preset="follow" type="button">Follow</button>
+              <button class="btn btn-xs btn-preset" data-preset="sagittal" type="button">Sagittal</button>
+              <button class="btn btn-xs btn-preset" data-preset="frontal" type="button">Frontal</button>
+              <button class="btn btn-xs btn-preset" data-preset="axial" type="button">Axial</button>
+            </div>
+          </div>
+          <div id="three-viewport" class="three-stage"></div>
+          <div class="three-overlay-bar">
+            <label class="toggle-pill"><input id="ov-grf" type="checkbox" checked /> GRF Vectors</label>
+            <label class="toggle-pill"><input id="ov-bos" type="checkbox" checked /> COM&ndash;BOS Vector</label>
+            <label class="toggle-pill"><input id="ov-trail" type="checkbox" checked /> CoM Trail</label>
+            <label class="toggle-pill"><input id="ov-stress" type="checkbox" checked /> Joint Stress</label>
+            <button id="btn-reset-trail" class="btn btn-xs btn-ghost" type="button">Reset Trail</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Synchronized Playback & Manual IC Bar -->
+      <div class="playback-bar card">
+        <div class="playback-controls">
+          <button id="btn-play-pause" class="btn btn-primary btn-sm" type="button">&#9654; Play</button>
+          <button id="btn-step-prev" class="btn btn-secondary btn-sm" type="button" title="Step -1 Frame">&lsaquo; -1</button>
+          <button id="btn-step-next" class="btn btn-secondary btn-sm" type="button" title="Step +1 Frame">+1 &rsaquo;</button>
+          <div class="speed-group" role="group" aria-label="Playback Speed">
+            <button class="btn btn-xs btn-speed" data-speed="0.1" type="button">0.1&times;</button>
+            <button class="btn btn-xs btn-speed active" data-speed="0.25" type="button">0.25&times;</button>
+            <button class="btn btn-xs btn-speed" data-speed="0.5" type="button">0.5&times;</button>
+            <button class="btn btn-xs btn-speed" data-speed="1.0" type="button">1.0&times;</button>
+          </div>
+        </div>
+
+        <div class="scrubber-wrap">
+          <div class="scrubber-track-box">
+            <div id="marker-ic-pin" class="timeline-pin pin-ic" title="P1 Initial Contact (IC)">
+              <span>P1 IC</span>
+            </div>
+            <div id="marker-collapse-pin" class="timeline-pin pin-collapse" title="Peak Collapse / Excursion">
+              <span>Collapse</span>
+            </div>
+            <input id="frame-scrubber" type="range" min="0" max="100" step="1" value="0" aria-label="Frame Scrubber" />
+          </div>
+          <div class="scrubber-meta">
+            <span id="scrubber-frame-label" class="mono">Frame 0 / 0</span>
+            <span id="scrubber-time-label" class="mono">t = 0.000 s (IC +0 ms)</span>
+          </div>
+        </div>
+
+        <div class="ic-override-group">
+          <span class="ic-label">IC Override:</span>
+          <button id="btn-ic-minus" class="btn btn-xs btn-secondary" type="button">-1</button>
+          <span id="ic-frame-readout" class="mono-pill">IC: --</span>
+          <button id="btn-ic-plus" class="btn btn-xs btn-secondary" type="button">+1</button>
+          <button id="btn-ic-auto" class="btn btn-xs btn-ghost" type="button">Auto</button>
+        </div>
+      </div>
+
+      <!-- Dual Synchronized Chart.js Plots -->
+      <div class="charts-grid">
+        <div class="card chart-card">
+          <div class="card-header">
+            <h3>Joint Kinematics Time-Series (ISB / Grood &amp; Suntay)</h3>
+            <span class="mono-pill">Click plot to scrub</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="chart-kinematics"></canvas>
+          </div>
+        </div>
+        <div class="card chart-card">
+          <div class="card-header">
+            <h3>MuJoCo Joint Kinetics &amp; Meyer Lab Failure Thresholds</h3>
+            <span class="mono-pill">Shaded = P2 (0&ndash;50 ms)</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="chart-kinetics"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: INJURY MECHANISMS & PTOA MAP                                 -->
+    <!-- =================================================================== -->
+    <section id="tab-diagnostics" class="tab-panel">
+      <!-- Causal Timing & Primary Verdict Banner -->
+      <div id="verdict-banner" class="verdict-banner">
+        <div class="verdict-main">
+          <span id="verdict-timing-badge" class="phase-pill">Evaluating Timing&hellip;</span>
+          <h2 id="verdict-title">Primary Mechanism Verdict</h2>
+          <p id="verdict-summary">Loading biomechanical diagnosis&hellip;</p>
+        </div>
+        <div id="verdict-gravity-box" class="verdict-gravity">
+          <strong>Gravity Plausibility Check</strong>
+          <span id="verdict-gravity-text">--</span>
+        </div>
+      </div>
+
+      <!-- Ranked Knee (K1-K5) & Ankle (A1-A3) Diagnostic Cards -->
+      <div class="mechanisms-grid">
+        <section class="card">
+          <div class="card-header">
+            <h3>Knee Injury Mechanisms (K1&ndash;K5)</h3>
+            <span class="mono-pill">Meyer Lab Thresholds</span>
+          </div>
+          <div id="knee-mechanisms-list" class="mechanism-cards-stack"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h3>Ankle &amp; Syndesmotic Mechanisms (A1&ndash;A3)</h3>
+            <span class="mono-pill">Button / Wei / Meyer (2013)</span>
+          </div>
+          <div id="ankle-mechanisms-list" class="mechanism-cards-stack"></div>
+        </section>
+      </div>
+
+      <!-- Split Analytical Panels: Button Sweep + 6-Zone PTOA Tibial Plateau SVG -->
+      <div class="analytical-split-grid">
+        <!-- Left: Button/Wei/Meyer/Haut (2013) Stiffness Sweep -->
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h3>Button, Wei, Meyer &amp; Haut (2013) Shoe/Tape Stiffness Sweep</h3>
+              <p class="card-desc-inline">Internal talocrural rotation (AJ<sub>rot</sub>) vs. eversion (AJ<sub>ever</sub>) across 10&ndash;55 N&middot;m/deg constraint.</p>
+            </div>
+            <span id="button-current-badge" class="mono-pill">38 N&middot;m/deg</span>
+          </div>
+          <div class="chart-box chart-box-tall">
+            <canvas id="chart-button-sweep"></canvas>
+          </div>
+          <div id="button-transfer-readout" class="button-readout-bar"></div>
+        </section>
+
+        <!-- Right: 6-Zone Tibial Plateau PTOA Contact Pressure & FEA Tresca Map -->
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h3>6-Zone Tibial Plateau PTOA &amp; FEA Tresca Map</h3>
+              <p class="card-desc-inline">Top-down axial view (<span id="ptoa-side-label">Left</span> Tibia) &middot; Acute death &ge;25 MPa, Severe &ge;30 MPa.</p>
+            </div>
+            <div id="ptoa-alert-badges" class="ptoa-alerts"></div>
+          </div>
+
+          <div class="ptoa-layout">
+            <div class="ptoa-svg-wrap">
+              <svg id="ptoa-plateau-svg" viewBox="0 0 420 300" class="ptoa-svg" role="img" aria-label="6-Zone Tibial Plateau Contact Pressure Map">
+                <!-- Dynamically rendered by app.js -->
+              </svg>
+            </div>
+            <div id="ptoa-zone-details" class="ptoa-details"></div>
+          </div>
+          <div id="ptoa-mri-match" class="mri-match-box"></div>
+        </section>
+      </div>
+
+      <!-- OpenLESS 7-Item Screening Table -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h3>OpenLESS Core 7-Item Jump-Landing Screen</h3>
+            <p class="card-desc-inline">Automated single-camera error screening mapped from Padua et al. LESS (Turner et al., 2024).</p>
+          </div>
+          <span id="openless-summary-badge" class="pill-badge">-- / 7 Errors</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Screening Criterion</th>
+                <th>Measured Value</th>
+                <th>Clinical Cutoff</th>
+                <th>Status</th>
+                <th>Biomechanical Interpretation</th>
+              </tr>
+            </thead>
+            <tbody id="openless-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3-Case Celebration Benchmark Comparison Table -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h3>3-Case NFL Celebration Benchmark Comparison</h3>
+            <p class="card-desc-inline">Side-by-side comparison of Tulloch (#55), Houston (#99), and Hutchinson (#97) using unified ISB kinematics &amp; Meyer scoring.</p>
+          </div>
+          <span class="mono-pill">Click any row to load case</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table benchmark-table">
+            <thead>
+              <tr>
+                <th>Athlete Case</th>
+                <th>IC Flex</th>
+                <th>&Delta;Valgus P2 / P3</th>
+                <th>Trunk (URL/LFL)</th>
+                <th>Strike</th>
+                <th>Peak vGRF</th>
+                <th>TFC</th>
+                <th>KAM</th>
+                <th>Primary Knee</th>
+                <th>Primary Ankle</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="benchmark-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Exports Toolbar -->
+      <section class="card export-toolbar-card">
+        <div class="export-info">
+          <h3>Export Clinical &amp; Simulation Deliverables</h3>
+          <p>Download synchronized time-series tables, complete diagnostic JSON, or a publication-grade PDF biomechanics report.</p>
+        </div>
+        <div class="export-actions">
+          <button id="btn-export-csv" class="btn btn-secondary" type="button">Download Kinematics + Kinetics CSV</button>
+          <button id="btn-export-json" class="btn btn-secondary" type="button">Download Analysis JSON</button>
+          <button id="btn-export-pdf" class="btn btn-primary" type="button">Generate Biomechanics PDF Report</button>
+        </div>
+      </section>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: 2024-2026 POSE & PHYSICS LITERATURE                          -->
+    <!-- =================================================================== -->
+    <section id="tab-literature" class="tab-panel">
+      <div class="lit-hero card">
+        <h2>2024&ndash;2026 Single-Camera Pose &amp; Physics-Informed Biomechanics Synthesis</h2>
+        <p>
+          Why raw computer-vision keypoints fail inverse dynamics (~1,000&times; acceleration noise amplification and 15&deg;&ndash;19&deg; out-of-plane valgus aliasing),
+          and how 2024&ndash;2026 world-grounded HMR, anatomical IK, and browser-native MuJoCo WASM contact physics bridge the gap to Dr. Eric Meyer&rsquo;s tissue failure thresholds.
+        </p>
+      </div>
+
+      <!-- Governing Equations (KaTeX) -->
+      <section class="card">
+        <div class="card-header">
+          <h3>Governing Coordinate, Filtering, Transfer &amp; Contact Equations</h3>
+          <span class="mono-pill">Rendered via KaTeX</span>
+        </div>
+        <div class="equations-grid">
+          <div class="eq-card">
+            <h4>1. ISB / Grood &amp; Suntay Knee Joint Coordinate System (JCS)</h4>
+            <p class="eq-note">Non-orthogonal floating axis $\vec{e}_2$ separating sagittal flexion ($\alpha$), coronal valgus/abduction ($\beta$), and axial internal tibial rotation ($\gamma$):</p>
+            <div class="eq-math">
+              $$\vec{e}_1 = \vec{z}_{\text{femur}}, \quad \vec{e}_3 = \vec{y}_{\text{tibia}}, \quad \vec{e}_2 = \frac{\vec{e}_3 \times \vec{e}_1}{\|\vec{e}_3 \times \vec{e}_1\|}, \quad \Delta\text{Valgus}_{\text{IC}}(t) = \beta(t) - \beta(t_{\text{IC}})$$
+            </div>
+          </div>
+          <div class="eq-card">
+            <h4>2. Adaptive One-Euro (1&euro;) Filter (Casiez et al., 2012)</h4>
+            <p class="eq-note">Speed-adaptive cutoff suppresses stance jitter while preserving explosive P2 (0&ndash;50 ms) deceleration transients:</p>
+            <div class="eq-math">
+              $$f_c(t) = f_{c,\min} + \beta \left|\dot{\hat{x}}(t)\right|, \qquad \alpha(f_c, \Delta t) = \frac{1}{1 + \frac{1}{2\pi f_c \Delta t}}$$
+            </div>
+          </div>
+          <div class="eq-card">
+            <h4>3. Button, Wei, Meyer &amp; Haut (2013) Ankle Transfer Equations</h4>
+            <p class="eq-note">Maps observable tibia-to-shoe angles ($TI$) and shoe/tape stiffness $S$ ($\text{N}\cdot\text{m/deg}$) to internal talocrural motion ($AJ$):</p>
+            <div class="eq-math">
+              $$AJ_{\text{rot}} = 0.2955 + 0.6804\,TI_{\text{rot}} + S(0.0089\,TI_{\text{rot}} - 0.0099)$$
+              $$AJ_{\text{ever}} = 0.1153 + 0.4209\,TI_{\text{ever}} + 0.0837\,TI_{\text{rot}} - S(0.0024\,TI_{\text{rot}} + 0.0007\,S + 0.0002)$$
+            </div>
+          </div>
+          <div class="eq-card">
+            <h4>4. MuJoCo Euler&ndash;Lagrange Contact Dynamics (500 Hz WASM)</h4>
+            <p class="eq-note">Solves forward/inverse-tracked rigid-body dynamics with compliant turf/hardwood unilateral ground contact constraints:</p>
+            <div class="eq-math">
+              $$M(q)\ddot{q} + C(q,\dot{q}) = \tau_{\text{act}} + J_c^T(q)\lambda_{\text{GRF}}, \qquad \text{TFC} = F_{\text{axial}} + F_{\text{quad}}\cos(\alpha_{\text{PT}})$$
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2024-2026 Methods Catalog -->
+      <section class="card">
+        <div class="card-header">
+          <h3>2024&ndash;2026 Monocular CV &amp; Physics-Based Biomechanics Methods</h3>
+          <span class="mono-pill">14 Key Frameworks</span>
+        </div>
+        <div class="lit-cards-grid">
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>OpenCap Monocular</strong><span>arXiv:2603.24733 (2026)</span></div>
+            <p>Utah Movement Bioengineering Lab (Gilon, Miller, Uhlrich). Combines WHAM + OpenSim IK + physics/ML dynamics from a single smartphone video, achieving <strong>4.8&deg; DOF MAE</strong> and <strong>3.4 cm</strong> pelvis translation MAE.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>WHAM</strong><span>CVPR 2024 &middot; arXiv:2312.07531</span></div>
+            <p>World-grounded Human Mesh Recovery using visual SLAM camera angular velocity + foot-ground contact prediction to eliminate foot sliding and separate camera pan from athlete motion.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>GVHMR</strong><span>SIGGRAPH Asia 2024</span></div>
+            <p>Gravity-View (GV) coordinate representation aligned with $-\vec{g}$ per frame, eliminating yaw/roll drift on panning broadcast clips to preserve upright vs. forward trunk inclination ($\theta_{\text{thorax}}$).</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>CameraHMR</strong><span>3DV 2025 &middot; arXiv:2411.08128</span></div>
+            <p>Full-perspective camera projection paired with <code>HumanFoV</code> focal-length estimation to correct perspective foreshortening across wide-angle and telephoto broadcast lenses.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>SAM 3D Body (MHR)</strong><span>Meta AI 2025/2026</span></div>
+            <p>Promptable full-body HMR accepting 2D keypoints/masks on the Momentum Human Rig (MHR), decoupling skeletal kinematics from soft-tissue shape during crowded tackle/pileup occlusions.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>BioPose (MQ-HMR + NeurIK)</strong><span>WACV 2025</span></div>
+            <p>Replaces unconstrained SMPL ball-and-socket rotations with Neural Inverse Kinematics (<code>NeurIK</code>) respecting physiological knee/ankle hinge-saddle constraints.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>Portable Biomechanics Lab (PBL)</strong><span>npj Digital Med 2024&ndash;2026</span></div>
+            <p>Fits an anatomically constrained skeleton to handheld moving smartphone video via multi-frame camera trajectory optimization, achieving <strong>&lt;3&deg;</strong> mean joint-angle error vs. optical mocap.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>PhysPT</strong><span>CVPR 2024 &middot; arXiv:2404.04430</span></div>
+            <p>Physics-aware Pretrained Transformer embedding Euler&ndash;Lagrange equations and foot-ground contact force losses to infer external contact forces and joint torques without force plates.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>MonoMSK</strong><span>arXiv:2511.19326 (2025)</span></div>
+            <p>Couples transformer inverse dynamics with an ODE forward musculoskeletal physics layer to guarantee dynamic consistency between 3D angles, GRF, and net joint moments.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>GRF-MV</strong><span>BMVC 2024</span></div>
+            <p>Pairs deep 3D mesh recovery (<code>HybrIK-XL</code>) with physics-based trajectory optimization to reconstruct 3D vertical and shear Ground Reaction Forces from single-camera video.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>Noisy Poses Break Inverse Dynamics</strong><span>arXiv:2605.24776 (2026)</span></div>
+            <p>Proves double-differentiating CV keypoints amplifies pose jitter by <strong>~1,000&times;</strong> (10&times; worse proximally). Zero-phase Butterworth filtering + differentiable RNEA (<code>SMPL-Dynamics</code>) cuts torque error up to 93%.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>AddBiomechanics 1.0</strong><span>PLOS ONE 2023 / ECCV 2024</span></div>
+            <p>Differentiable physics engine (Nimble) automating scaling, marker registration, IK, and ID across 70+ hours / 24M+ frames (~1.38&ndash;1.5 cm RMSE) for physically consistent motion priors.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>Sports2D &amp; Pose2Sim</strong><span>JOSS 2024 / Sensors 2022</span></div>
+            <p>Open-source <code>RTMPose</code> pipelines generating OpenSim-ready kinematics (2&deg;&ndash;6&deg; RMSE, CMC &gt; 0.85&ndash;0.95) and validating markerless sports angle extraction.</p>
+          </article>
+          <article class="lit-item">
+            <div class="lit-item-head"><strong>MuJoCo WASM (mujoco-js)</strong><span>Browser-Native 500 Hz</span></div>
+            <p>Compiles C/C++ MuJoCo rigid-body &amp; compliant turf/court contact dynamics into client-side WebAssembly, executing real-time 500 Hz landing simulations with zero server GPU latency.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Meyer Lab Threshold Quick-Reference Table -->
+      <section class="card">
+        <div class="card-header">
+          <h3>Meyer Experimental Biomechanics Lab — Quantitative Failure Thresholds</h3>
+          <span class="mono-pill">Clinical &amp; Cadaveric Benchmarks</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Biomechanical Variable</th>
+                <th>Threshold / Distribution</th>
+                <th>Injury / Mechanism Significance</th>
+                <th>Primary Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Isolated TFC (Axial Compression)</strong></td>
+                <td class="mono">6.0 &plusmn; 1.9 kN (range 3.2&ndash;9.4 kN)</td>
+                <td>ACL rupture via posterior tibial slope wedge + kissing bone bruise (K1)</td>
+                <td>Meyer &amp; Haut (2005/2008)</td>
+              </tr>
+              <tr>
+                <td><strong>Combined TFC + Valgus Bending (VB)</strong></td>
+                <td class="mono">3.7 &plusmn; 1.3 kN (38% drop, p=0.03)</td>
+                <td>Multiplanar valgus + axial overload lowers ACL tolerance (K3)</td>
+                <td>Meyer Dissertation Ch. 6</td>
+              </tr>
+              <tr>
+                <td><strong>Internal Tibial Torque (ITT / ITR)</strong></td>
+                <td class="mono">41 N&middot;m (50% fail) &middot; 37 &plusmn; 17 N&middot;m</td>
+                <td>Rotational cleat-turf lock; Kiapour ITR&rarr;Valgus coupling (K2)</td>
+                <td>Meyer Ch. 4; Kiapour (2014)</td>
+              </tr>
+              <tr>
+                <td><strong>External Knee Abduction Moment (KAM)</strong></td>
+                <td class="mono">&gt;21.74 N&middot;m (2D) / &gt;25.25 N&middot;m (lab)</td>
+                <td>High ACL risk; &gt;48 N&middot;m crosses Quatman MCL overtake boundary (K3)</td>
+                <td>Myer (2011); Quatman (2013)</td>
+              </tr>
+              <tr>
+                <td><strong>Knee Hyperextension (HE)</strong></td>
+                <td class="mono">-34 &plusmn; 11&deg; @ 108 &plusmn; 46 N&middot;m</td>
+                <td>83% ACL + 83% PCL + 100% posterior capsule injury (K4)</td>
+                <td>Meyer Dissertation Ch. 5</td>
+              </tr>
+              <tr>
+                <td><strong>URL vs. LFL Landing Kinetics</strong></td>
+                <td class="mono">5.3 BW @ 36 ms (+14.1&deg; trunk) vs 3.9 BW @ 66 ms</td>
+                <td>Upright heel-strike increases peak vGRF &amp; +56% knee extensor moment</td>
+                <td>Shimokochi (2012); Boden (2009)</td>
+              </tr>
+              <tr>
+                <td><strong>Ankle External Rotation Torque</strong></td>
+                <td class="mono">71 N&middot;m (50% fail) &middot; 42&ndash;65&deg; ER</td>
+                <td>ATiFL (A1) with unlocked eversion vs. ADL / complex (A2) when stiffened</td>
+                <td>Meyer SBC 2009; Button (2013)</td>
+              </tr>
+              <tr>
+                <td><strong>FieldTurf vs. Natural Grass Traction</strong></td>
+                <td class="mono">118.3 N&middot;m vs. 83.1&ndash;95.9 N&middot;m</td>
+                <td>Non-divoting FieldTurf: NFL ACL IDR 1.67, High Ankle IDR 1.31</td>
+                <td>Villwock (2009); Hershman (2012)</td>
+              </tr>
+              <tr>
+                <td><strong>Tibial Plateau PTOA / FEA Tresca</strong></td>
+                <td class="mono">&ge;25 MPa death &middot; &ge;30 MPa microcrack</td>
+                <td>AC 5.5 MPa, TB 15.0 MPa, SB 30.5 (Lat) / 34.5 (Med) MPa Tresca limits</td>
+                <td>Meyer Ch. 7; Haut PTOA</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <strong>Lawrence Technological University &middot; Experimental Biomechanics Laboratory (EBL)</strong> &mdash;
+        <a href="https://ltuebl.github.io/" target="_blank" rel="noopener">ltuebl.github.io</a>
+      </div>
+      <div>
+        Open-Source Research &amp; Teaching Tool &middot; MIT License &middot; Runs 100% Client-Side (MediaPipe + MuJoCo WASM + Three.js)
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -82,6 +82,17 @@ export const SURFACES = Object.freeze({
     nflHighAnkleIdr: 1.0,
     notes: 'Indoor court surface: high dry rubber-wood friction during cutting/jump stops without cleat interlock.',
   }),
+  gymnastics_mat: Object.freeze({
+    id: 'gymnastics_mat',
+    label: 'Gymnastics Landing Mat (20 cm Foam Pad)',
+    peakTorqueNm: 52.0,
+    rotStiffNmDeg: 1.4,
+    divotCapNm: null,
+    divots: false,
+    nflAclIdr: 0.75,
+    nflHighAnkleIdr: 0.55,
+    notes: 'Dual-density FIG landing mat: high vertical foam damping and low rotational skin-fabric torque (~52 N·m) compared to cleated turf; knee flexion impulse still dominates ACL tension.',
+  }),
 });
 
 /**
@@ -89,6 +100,12 @@ export const SURFACES = Object.freeze({
  * from Button, Wei, Meyer & Haut (2013) & `11_BiomechanicalModeling.pptx`.
  */
 export const SHOE_STIFFNESS_PRESETS = Object.freeze({
+  barefoot: Object.freeze({
+    id: 'barefoot',
+    label: 'Barefoot / Unconstrained (2.0 N·m/deg)',
+    stiffNmDeg: 2.0,
+    category: 'barefoot',
+  }),
   powerflex: Object.freeze({
     id: 'powerflex',
     label: 'Powerflex Tape (13.5 N·m/deg)',
@@ -151,7 +168,7 @@ function resolveSurface(surface) {
 }
 
 function resolveShoeStiff(shoeStiff) {
-  if (Number.isFinite(shoeStiff)) return Math.max(5, Math.min(80, shoeStiff));
+  if (Number.isFinite(shoeStiff)) return Math.max(2, Math.min(80, shoeStiff));
   if (typeof shoeStiff === 'string' && SHOE_STIFFNESS_PRESETS[shoeStiff]) {
     return SHOE_STIFFNESS_PRESETS[shoeStiff].stiffNmDeg;
   }
@@ -305,6 +322,10 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
   const minKneeFlex = sum.minKneeFlexPost ?? kneeFlexIc;
   const kneeFlexDispP2 = sum.kneeFlexDispP2 ?? 10;
   const kneeFlexDispTotal = sum.kneeFlexDispTotal ?? 30;
+  const maxKneeFlexPost = sum.maxKneeFlexPost ?? (kneeFlexIc + kneeFlexDispTotal);
+  const isBilateral = Boolean(sum.isBilateralLanding ?? events.isBilateralLanding);
+  const isBarefoot = stiffNmDeg <= 6.0;
+  const isSoftMat = surface.peakTorqueNm <= 65.0;
   const valgusIc = sum.kneeValgusAtIc ?? 4;
   const deltaValgusP2 = sum.deltaValgusP2 ?? 3;
   const deltaValgusP3 = sum.deltaValgusP3 ?? 10;
@@ -449,7 +470,8 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
     k1Score += 6;
     k1Reasons.push(`Stiff P2 flexion arrest (Δ${kneeFlexDispP2.toFixed(1)}° in 0–50 ms).`);
   }
-  if (minKneeFlex < -5) k1Score *= 0.65;
+  if (minKneeFlex < -5 && kneeFlexIc >= 15) k1Score *= 0.72;
+  else if (minKneeFlex < -5) k1Score *= 0.88;
   if (p.directContact) k1Score *= 0.55;
   k1Score = clamp(Math.round(k1Score));
 
@@ -566,6 +588,8 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
   // -------------------------------------------------------------------------
   // External foot rotation (TI_rot / AJ_rot) is the primary driver for both A1 & A2
   const erGate = clamp((tiRotDynamic - 5) / 16, 0.08, 1.0);
+  const barefootAnkleScale = isBarefoot ? (estAnkleTorqueNm >= 65 ? 0.80 : 0.42) : 1.0;
+  const softMatAnkleScale = isSoftMat ? 0.68 : 1.0;
 
   const a1Reasons = [];
   let a1Score = 0;
@@ -580,7 +604,7 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
       `Subtalar pre-eversion unlocking (${p.preEvertedAnkle ? '20° flagged' : tiEverMax.toFixed(1) + '° obs'}): shifts talus +3 mm laterally & 27° ER (~10% ATiFL pre-strain).`
     );
   }
-  if (stiffNmDeg < 30 && buttonTransfer.ajEver >= 3.0) {
+  if (!isBarefoot && stiffNmDeg < 30 && buttonTransfer.ajEver >= 3.0) {
     a1Score += 22 * erGate;
     a1Reasons.push(
       `Flexible footwear/taping (${stiffNmDeg.toFixed(1)} N·m/deg) permits AJ_ever = ${buttonTransfer.ajEver.toFixed(1)}° (Wei/Meyer 5.6–6.7° isolated ATiFL window).`
@@ -594,20 +618,25 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
     a1Score += 8 * erGate;
     a1Reasons.push(`Dorsiflexed/neutral ankle plant (${ankleDfIc.toFixed(1)}°) loads distal tibiofibular syndesmosis.`);
   }
+  if (isBarefoot || isSoftMat) {
+    a1Reasons.push(
+      `${isBarefoot ? 'Barefoot unconstrained foot/ankle' : 'Shoe'} on ${surface.label} lowers syndesmotic external-rotation entrapment risk (scale ${(barefootAnkleScale * softMatAnkleScale).toFixed(2)}x).`
+    );
+  }
   if (tiInvMax >= 25) a1Score *= 0.45;
-  a1Score = clamp(Math.round(a1Score));
+  a1Score = clamp(Math.round(a1Score * barefootAnkleScale * softMatAnkleScale));
 
   // A2: Deltoid (ADL) / Complex (ATiFL + ADL / Fibular Fx)
   const a2Reasons = [];
   let a2Score = 0;
   a2Score += clamp(torque71Ratio * 24, 0, 26) * erGate;
-  if (stiffNmDeg >= 35 || buttonTransfer.ajEver < 2.0) {
+  if (!isBarefoot && (stiffNmDeg >= 35 || buttonTransfer.ajEver < 2.0)) {
     a2Score += 32 * erGate;
     a2Reasons.push(
       `Footwear/tape constraint (${stiffNmDeg.toFixed(1)} N·m/deg) suppresses talus eversion (AJ_ever = ${buttonTransfer.ajEver.toFixed(1)}° < 2°, Wei/Meyer 1.2–1.7°) while amplifying AJ_rot (${buttonTransfer.ajRot.toFixed(1)}°).`
     );
   }
-  if (!p.preEvertedAnkle && Math.abs(tiEverMax) < 8) {
+  if (!isBarefoot && !p.preEvertedAnkle && Math.abs(tiEverMax) < 8) {
     a2Score += 18 * erGate;
     a2Reasons.push('Neutral subtalar joint lock steers external rotation torque directly into talocrural ADL / fibular spiral fracture.');
   }
@@ -618,7 +647,7 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
     a2Reasons.push(`Low external foot rotation (${tiRotObs.toFixed(1)}° < 20°), limiting rotational ADL/syndesmotic loading.`);
   }
   if (tiInvMax >= 25) a2Score *= 0.45;
-  a2Score = clamp(Math.round(a2Score));
+  a2Score = clamp(Math.round(a2Score * barefootAnkleScale * softMatAnkleScale));
 
   // A3: Lateral Supination (ATaFL / CaFL) — Fong 2009 48° inv / 632 deg/s
   const a3Reasons = [];
@@ -638,6 +667,29 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
   }
   a3Score = clamp(Math.round(a3Score));
 
+  // Protective Soft-Landing Absorption Gate (e.g., PT-retrained symmetrical deep squat on compliant pad)
+  const protectiveAbsorption =
+    kneeFlexDispTotal >= 24 &&
+    maxKneeFlexPost >= 45 &&
+    deltaValgusP2 < 6 &&
+    deltaValgusP3 < 15 &&
+    !p.directContact &&
+    minKneeFlex >= -3 &&
+    (isBilateral || isSoftMat);
+
+  if (protectiveAbsorption) {
+    k1Score = clamp(Math.round(k1Score * 0.42));
+    k4Score = clamp(Math.round(k4Score * 0.42));
+    k2Score = clamp(Math.round(k2Score * 0.55));
+    k3Score = clamp(Math.round(k3Score * 0.55));
+    if (isBilateral && isSoftMat) {
+      a3Score = clamp(Math.round(a3Score * 0.45));
+    }
+    const absNote = `Protective deep knee flexion absorption (Δ${kneeFlexDispTotal.toFixed(0)}° -> peak ${maxKneeFlexPost.toFixed(0)}°, ΔValgus P2 ${deltaValgusP2.toFixed(1)}°) on ${isBilateral ? 'bilateral stance' : surface.label} attenuates ACL peak tension.`;
+    k1Reasons.push(absNote);
+    k3Reasons.push(absNote);
+  }
+
   // -------------------------------------------------------------------------
   // 5. 6-Zone Tibial Plateau PTOA Contact Pressure (MPa) & FEA Tresca Map
   // -------------------------------------------------------------------------
@@ -646,7 +698,7 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
   const wK3 = k3Score;
   const wK4 = k4Score;
   const wSum = Math.max(1, wK1 + wK2 + wK3 + wK4);
-  const loadScale = clamp(0.75 + 0.30 * (estTfcKn / 6.0), 0.70, 1.30);
+  const loadScale = clamp(0.75 + 0.30 * (estTfcKn / 6.0), 0.70, 1.30) * (protectiveAbsorption ? 0.72 : 1.0);
 
   // Mechanism-specific 6-zone pressure templates (MPa) calibrated to MASTER_SPECS §3.6B Table:
   // K1: Med Max 30-34 (Cent/Post), Lat Max 24-33 (Post 77%)
@@ -864,6 +916,24 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
   };
 
   const allRanked = [...Object.values(knee), ...Object.values(ankle)].sort((a, b) => b.score - a.score);
+  const topScore = allRanked[0]?.score ?? 0;
+  const riskTier =
+    protectiveAbsorption || (topScore < 42 && openLess.errorCount <= 2)
+      ? 'LOW_RISK'
+      : topScore < 65
+      ? 'MODERATE_RISK'
+      : 'HIGH_RISK';
+  const riskLabel =
+    riskTier === 'LOW_RISK'
+      ? 'Low Injury Risk — Protective Soft Landing'
+      : riskTier === 'MODERATE_RISK'
+      ? 'Moderate Injury Risk'
+      : 'High ACL / Lower-Extremity Injury Risk';
+  const riskSummary = protectiveAbsorption
+    ? `Deep eccentric flexion absorption (Δ${kneeFlexDispTotal.toFixed(0)}°, peak ${maxKneeFlexPost.toFixed(0)}°) with controlled P2 valgus (${deltaValgusP2.toFixed(1)}°) substantially reduces ACL failure risk.`
+    : kneeFlexDispTotal < 30 && !p.directContact
+    ? `Stiff landing absorption (Δ${kneeFlexDispTotal.toFixed(0)}° < 30°) concentrates vertical/anterior-shear impulse on passive restraints.`
+    : `Multiplanar loading profile (${allRanked[0].code}: ${topScore}/100) on ${surface.label}.`;
 
   return {
     params: {
@@ -879,6 +949,15 @@ export function evaluateInjuryMechanisms(kinematics, physics = null, params = {}
       estItrNm: Number(estItrNm.toFixed(1)),
       estAnkleTorqueNm: Number(estAnkleTorqueNm.toFixed(1)),
       buttonTransfer,
+    },
+    landingRisk: {
+      tier: riskTier,
+      label: riskLabel,
+      summary: riskSummary,
+      protectiveAbsorption,
+      isBarefoot,
+      isSoftMat,
+      isBilateral,
     },
     knee,
     ankle,

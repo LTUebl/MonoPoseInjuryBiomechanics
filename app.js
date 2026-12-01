@@ -45,6 +45,7 @@ const state = {
   activeTitle: 'Stephen Tulloch (#55) — Sack Celebration Jump Landing',
   activeSubtitle: '',
   sourceType: 'precomputed', // 'precomputed' | 'live-demo' | 'upload'
+  sourceFilename: 'tulloch_celebration.mp4',
   videoUrl: null,
   uploadedObjectUrl: null,
   targetNormPt: null, // { x, y } or null
@@ -436,6 +437,7 @@ async function loadPrecomputedDemo(demoId, { switchToStudio = false } = {}) {
   state.activeTitle = demo.title;
   state.activeSubtitle = demo.subtitle;
   state.sourceType = 'precomputed';
+  state.sourceFilename = (demo.videoPath || demoId).split('/').pop();
   state.rawFrames = demo.frames || [];
   state.icIndexOverride = Number.isInteger(demo.events?.icFrame) ? demo.events.icFrame : null;
 
@@ -478,6 +480,7 @@ async function runLiveMediaPipeOnDemo(demoId) {
   state.activeTitle = `${demo.title} (Live MediaPipe)`;
   state.activeSubtitle = demo.subtitle;
   state.sourceType = 'live-demo';
+  state.sourceFilename = (demo.videoPath || demoId).split('/').pop();
   state.icIndexOverride = null; // Let auto-detector find IC on freshly extracted clip
   applyAthleteToUI(demo.athlete);
   renderDemoCards();
@@ -667,7 +670,8 @@ function updateKpiStrip() {
   $('kpi-ankle-er').textContent = `${d.kinetics.estAnkleTorqueNm.toFixed(1)} N·m`;
   $('kpi-ic-flex').textContent = `${k.summary.kneeFlexAtIc.toFixed(1)}°`;
   $('kpi-primary-mech').textContent = `${d.primaryMechanism.code}: ${d.primaryMechanism.name}`;
-  $('kpi-primary-sub').textContent = `Score ${d.primaryMechanism.score}/100 · ΔValgus P2 ${signedFixed(k.summary.deltaValgusP2)}° / P3 ${signedFixed(k.summary.deltaValgusP3)}°`;
+  const riskShort = d.landingRisk?.tier === 'LOW_RISK' ? 'LOW RISK' : d.landingRisk?.tier === 'MODERATE_RISK' ? 'MOD RISK' : 'HIGH RISK';
+  $('kpi-primary-sub').textContent = `${riskShort} (${d.primaryMechanism.score}/100) · ΔValgus P2 ${signedFixed(k.summary.deltaValgusP2)}° / P3 ${signedFixed(k.summary.deltaValgusP3)}°`;
 
   const engBadge = $('physics-engine-badge');
   if (p.engine === 'mujoco-wasm') {
@@ -1459,8 +1463,11 @@ function renderDiagnosticsTab() {
     timingBadge.className = 'phase-pill phase-p1';
   }
 
-  $('verdict-title').textContent = `Primary Verdict: ${d.primaryMechanism.code} — ${d.primaryMechanism.name} (${d.primaryMechanism.score}/100)`;
-  $('verdict-summary').textContent = d.primaryMechanism.rationales[0] || '';
+  const riskTag = d.landingRisk?.label ? ` [${d.landingRisk.label}]` : '';
+  $('verdict-title').textContent = `Primary Verdict: ${d.primaryMechanism.code} — ${d.primaryMechanism.name} (${d.primaryMechanism.score}/100)${riskTag}`;
+  $('verdict-summary').textContent = d.landingRisk?.protectiveAbsorption
+    ? d.landingRisk.summary
+    : d.primaryMechanism.rationales[0] || d.landingRisk?.summary || '';
   $('verdict-gravity-text').textContent = k.gravityCheck.note;
 
   // 2. Ranked Knee & Ankle Mechanism Cards
@@ -1893,14 +1900,98 @@ function exportCsv() {
     );
   }
 
-  const slug = (state.activeDemoId || 'custom').replace(/[^a-z0-9_-]/gi, '_');
-  triggerDownload(`monopose_${slug}_kinematics_kinetics.csv`, lines.join('\n'), 'text/csv;charset=utf-8;');
+  const stem = getExportFileStem();
+  triggerDownload(`${stem}_kinematics_kinetics.csv`, lines.join('\n'), 'text/csv;charset=utf-8;');
+}
+
+function getExportFileStem() {
+  const rawName = state.sourceFilename || state.activeDemoId || 'biomechanics_analysis';
+  const noExt = String(rawName).replace(/\.[^/.]+$/, '');
+  const clean = noExt.replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '');
+  return clean || 'biomechanics_analysis';
+}
+
+function pdfSafe(str) {
+  return String(str ?? '')
+    .replace(/→/g, '->')
+    .replace(/←/g, '<-')
+    .replace(/[–—]/g, '-')
+    .replace(/≥/g, '>=')
+    .replace(/≤/g, '<=')
+    .replace(/Δ/g, 'd')
+    .replace(/±/g, '+/-')
+    .replace(/×/g, 'x')
+    .replace(/·/g, '-')
+    .replace(/[^\x20-\x7E\xB0\xB2]/g, ' ');
+}
+
+function captureChartOnWhite(canvasId) {
+  const src = $(canvasId);
+  if (!src || src.width < 10 || src.height < 10) return null;
+  const off = document.createElement('canvas');
+  off.width = src.width;
+  off.height = src.height;
+  const ctx = off.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, off.width, off.height);
+  ctx.drawImage(src, 0, 0);
+  return off.toDataURL('image/png');
+}
+
+async function seekVideoAndCapturePair(frameIdx) {
+  const k = state.kinematics;
+  const fr = k.frames[frameIdx];
+  const video = $('studio-video');
+  if (video && video.readyState >= 1 && Number.isFinite(fr?.t)) {
+    const diff = Math.abs((video.currentTime || 0) - fr.t);
+    if (diff > 0.008) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          video.removeEventListener('seeked', finish);
+          resolve();
+        };
+        video.addEventListener('seeked', finish, { once: true });
+        try {
+          video.currentTime = fr.t;
+        } catch (_) {
+          finish();
+        }
+        setTimeout(finish, 350);
+      });
+    }
+  }
+  renderStudioAtFrame(frameIdx);
+  await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
+  const canvas2d = $('pose-overlay-canvas');
+  const img2d = canvas2d ? canvas2d.toDataURL('image/jpeg', 0.9) : null;
+  let img3d = null;
+  try {
+    img3d = state.viewport3d?.captureSnapshotDataUrl?.() || null;
+  } catch (_) {
+    img3d = null;
+  }
+  const tRelMs = k.tRelIcMs[frameIdx] ?? 0;
+  return {
+    frameIdx,
+    tReal: fr.tReal,
+    tRelMs,
+    kneeFlexInj: fr.kneeFlexInj,
+    kneeValgusInj: fr.kneeValgusInj,
+    trunkInclination: fr.trunkInclination,
+    img2d,
+    img3d,
+  };
 }
 
 function exportJson() {
   if (!state.kinematics || !state.diagnosis || !state.physics) return;
   const payload = {
     exportedAt: new Date().toISOString(),
+    sourceFilename: state.sourceFilename,
     caseTitle: state.activeTitle,
     solverEngine: state.physics.engine,
     config: state.kinematics.config,
@@ -1918,153 +2009,289 @@ function exportJson() {
       ankleErTorque_Nm: state.physics.ankleErTorque_Nm,
     },
   };
-  const slug = (state.activeDemoId || 'custom').replace(/[^a-z0-9_-]/gi, '_');
-  triggerDownload(`monopose_${slug}_analysis.json`, JSON.stringify(payload, null, 2), 'application/json');
+  const stem = getExportFileStem();
+  triggerDownload(`${stem}_analysis.json`, JSON.stringify(payload, null, 2), 'application/json');
 }
 
-function exportPdfReport() {
+async function exportPdfReport() {
   if (!window.jspdf?.jsPDF || !state.diagnosis || !state.kinematics || !state.physics) return;
-  const { jsPDF } = window.jspdf;
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-  const d = state.diagnosis;
-  const k = state.kinematics;
-  const s = k.summary;
+  const btn = $('btn-export-pdf');
+  const prevBtnText = btn?.textContent || 'Export PDF Report';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Exporting PDF…';
+  }
 
-  let y = 16;
-  doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, 210, 28, 'F');
-  doc.setTextColor(255, 255, 255);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
-  doc.text('Single-Camera Pose & MuJoCo Injury Biomechanics Report', 14, 12);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
-  doc.text('Lawrence Technological University · Experimental Biomechanics Laboratory (LTU EBL)', 14, 19);
-  doc.text(`Case: ${state.activeTitle} · Solver: ${state.physics.engine}`, 14, 24.5);
+  const savedFrameIdx = state.currentFrameIdx;
+  const wasPlaying = state.isPlaying;
+  if (wasPlaying) stopPlayback();
 
-  y = 36;
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
-  doc.text(`Primary Verdict: ${d.primaryMechanism.code} — ${d.primaryMechanism.name} (${d.primaryMechanism.score}/100)`, 14, y);
-  y += 6;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  const verdictLines = doc.splitTextToSize(
-    `Causal Timing: ${d.knee.K3.valgusTimingPhase} | Gravity Check: ${k.gravityCheck.note}`,
-    182
-  );
-  doc.text(verdictLines, 14, y);
-  y += verdictLines.length * 4.5 + 4;
+  try {
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+    const d = state.diagnosis;
+    const k = state.kinematics;
+    const s = k.summary;
+    const stem = getExportFileStem();
+    const n = k.frames.length;
+    const fs = k.config.fsVideo || 30;
 
-  // Subject & Parameters
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text('1. Subject, Surface & Morphology Configuration', 14, y);
-  y += 5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  doc.text(
-    `Mass: ${d.params.massKg} kg | Height: ${d.params.heightM} m | Injured Side: ${d.params.injuredSide.toUpperCase()} | Surface: ${d.params.surface.label}`,
-    14,
-    y
-  );
-  y += 4.5;
-  doc.text(
-    `Shoe Stiffness: ${d.params.stiffNmDeg} N·m/deg | PTS: ${d.anatomy.ptsDeg}° | MTD: ${d.anatomy.mtdMm} mm | ACL CSA: ${d.anatomy.aclCsaMm2} mm² (${d.anatomy.compositeMultiplier.toFixed(2)}x)`,
-    14,
-    y
-  );
-  y += 7;
+    // Ensure Chart.js canvases are freshly rendered before screenshot capture
+    updateStudioCharts();
+    renderDiagnosticsTab();
 
-  // Key Kinematics & Kinetics
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text('2. Quantitative Kinematics & MuJoCo Kinetics', 14, y);
-  y += 5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  doc.text(
-    `IC Knee Flex: ${s.kneeFlexAtIc.toFixed(1)}° | Valgus IC: ${s.kneeValgusAtIc.toFixed(1)}° | dValgus P2 (0-50 ms): ${signedFixed(s.deltaValgusP2)}° | dValgus P3: ${signedFixed(s.deltaValgusP3)}°`,
-    14,
-    y
-  );
-  y += 4.5;
-  doc.text(
-    `Trunk Inclination at IC: ${s.trunkInclinationAtIc.toFixed(1)}° (${s.trunkInclinationAtIc > 0 ? 'URL' : 'LFL'}) | Strike: ${s.heelStrikeAtIc ? 'Heel/Flatfoot' : 'Toe-First'} | COM_BOS/L_fem: ${s.comBosNormAtIc.toFixed(2)}`,
-    14,
-    y
-  );
-  y += 4.5;
-  doc.text(
-    `Peak vGRF: ${d.kinetics.estVgrfBw.toFixed(2)} BW | TFC: ${d.kinetics.estTfcKn.toFixed(2)} kN | Ext KAM: ${d.kinetics.estKamNm.toFixed(1)} N·m | ITR: ${d.kinetics.estItrNm.toFixed(1)} N·m | Ankle ER: ${d.kinetics.estAnkleTorqueNm.toFixed(1)} N·m`,
-    14,
-    y
-  );
-  y += 7;
+    // Capture 3 key frames (Pre-IC Approach, P1 Initial Contact, Peak Flexion / Collapse)
+    const preIdx = Math.max(0, k.events.icIdx - Math.max(3, Math.round(0.16 * fs)));
+    const icIdx = k.events.icIdx;
+    const postIdx =
+      Math.abs(k.events.collapseIdx - icIdx) >= 2
+        ? k.events.collapseIdx
+        : k.events.peakFlexIdx ?? Math.min(n - 1, icIdx + Math.round(0.20 * fs));
+    const keySpec = [
+      { label: 'P0 Pre-IC Approach', idx: preIdx },
+      { label: 'P1 Initial Contact (0 ms)', idx: icIdx },
+      { label: 'P2/P3 Peak Flexion / Collapse', idx: postIdx },
+    ];
+    const keyCaptures = [];
+    for (const ks of keySpec) {
+      const cap = await seekVideoAndCapturePair(ks.idx);
+      keyCaptures.push({ ...cap, label: ks.label });
+    }
 
-  // Mechanisms
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text('3. Ranked Knee (K1–K5) & Ankle (A1–A3) Mechanisms', 14, y);
-  y += 5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  for (const m of d.rankedMechanisms) {
-    if (y > 265) {
+    // -----------------------------------------------------------------------
+    // PAGE 1: Executive Verdict, Subject Configuration & Ranked Mechanisms
+    // -----------------------------------------------------------------------
+    doc.setFillColor(15, 23, 42);
+    doc.rect(0, 0, 210, 29, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13.5);
+    doc.text('Single-Camera Pose & MuJoCo Injury Biomechanics Report', 14, 11.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text(pdfSafe('Lawrence Technological University - Experimental Biomechanics Laboratory (LTU EBL)'), 14, 18);
+    doc.text(
+      pdfSafe(`File: ${state.sourceFilename || stem} | Case: ${state.activeTitle} | Solver: ${state.physics.engine}`),
+      14,
+      24
+    );
+
+    let y = 36;
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.text(
+      pdfSafe(`Landing Assessment: ${d.landingRisk?.label || d.primaryMechanism.name}`),
+      14,
+      y
+    );
+    y += 5.2;
+    doc.setFontSize(10);
+    doc.text(
+      pdfSafe(`Top Ranked Mechanism: ${d.primaryMechanism.code} - ${d.primaryMechanism.name} (${d.primaryMechanism.score}/100)`),
+      14,
+      y
+    );
+    y += 5;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
+    const verdictLines = doc.splitTextToSize(
+      pdfSafe(`${d.landingRisk?.summary || ''} | Timing: ${d.knee.K3.valgusTimingPhase} | ${k.gravityCheck.note}`),
+      182
+    );
+    doc.text(verdictLines, 14, y);
+    y += verdictLines.length * 4.2 + 3.5;
+
+    // Subject & Parameters
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.2);
+    doc.text('1. Subject, Surface & Morphology Configuration', 14, y);
+    y += 4.8;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
+    doc.text(
+      pdfSafe(
+        `Mass: ${d.params.massKg} kg | Height: ${d.params.heightM} m | Side: ${d.params.injuredSide.toUpperCase()} (${s.isBilateralLanding ? 'Bilateral' : 'Single-Leg'}) | Surface: ${d.params.surface.label}`
+      ),
+      14,
+      y
+    );
+    y += 4.3;
+    doc.text(
+      pdfSafe(
+        `Footwear/Constraint: ${d.params.stiffNmDeg} N*m/deg | PTS: ${d.anatomy.ptsDeg}° | MTD: ${d.anatomy.mtdMm} mm | ACL CSA: ${d.anatomy.aclCsaMm2} mm² (${d.anatomy.compositeMultiplier.toFixed(2)}x)`
+      ),
+      14,
+      y
+    );
+    y += 6.2;
+
+    // Key Kinematics & Kinetics
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.2);
+    doc.text('2. Quantitative Kinematics & MuJoCo Kinetics', 14, y);
+    y += 4.8;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
+    doc.text(
+      pdfSafe(
+        `IC Flex: ${s.kneeFlexAtIc.toFixed(1)}° -> Max Flex: ${s.maxKneeFlexPost.toFixed(1)}° (ROM d${s.kneeFlexDispTotal.toFixed(1)}°) | Valgus IC: ${s.kneeValgusAtIc.toFixed(1)}° | dP2: ${signedFixed(s.deltaValgusP2)}° | dP3: ${signedFixed(s.deltaValgusP3)}°`
+      ),
+      14,
+      y
+    );
+    y += 4.3;
+    doc.text(
+      pdfSafe(
+        `Trunk IC: ${s.trunkInclinationAtIc.toFixed(1)}° (${s.trunkInclinationAtIc > 0 ? 'URL' : 'LFL'}) | Strike: ${s.heelStrikeAtIc ? 'Heel/Flatfoot' : 'Toe-First'} | COM_BOS/L_fem: ${s.comBosNormAtIc.toFixed(2)}`
+      ),
+      14,
+      y
+    );
+    y += 4.3;
+    doc.text(
+      pdfSafe(
+        `Peak vGRF: ${d.kinetics.estVgrfBw.toFixed(2)} BW | TFC: ${d.kinetics.estTfcKn.toFixed(2)} kN | Ext KAM: ${d.kinetics.estKamNm.toFixed(1)} N*m | ITR: ${d.kinetics.estItrNm.toFixed(1)} N*m | Ankle ER: ${d.kinetics.estAnkleTorqueNm.toFixed(1)} N*m`
+      ),
+      14,
+      y
+    );
+    y += 6.2;
+
+    // Ranked Mechanisms
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.2);
+    doc.text('3. Ranked Knee (K1-K5) & Ankle (A1-A3) Mechanisms', 14, y);
+    y += 4.8;
+    doc.setFontSize(8.4);
+    for (const m of d.rankedMechanisms) {
+      if (y > 266) {
+        doc.addPage();
+        y = 18;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.text(pdfSafe(`${m.code} (${m.score}/100) - ${m.name}`), 14, y);
+      y += 3.8;
+      doc.setFont('helvetica', 'normal');
+      if (m.rationales[0]) {
+        const rLines = doc.splitTextToSize(pdfSafe(`* ${m.rationales[0]}`), 178);
+        doc.text(rLines, 17, y);
+        y += rLines.length * 3.7 + 1.4;
+      }
+    }
+    y += 3.5;
+
+    if (y > 246) {
       doc.addPage();
       y = 18;
     }
     doc.setFont('helvetica', 'bold');
-    doc.text(`${m.code} (${m.score}/100) — ${m.name}`, 14, y);
-    y += 4;
+    doc.setFontSize(10.2);
+    doc.text('4. 6-Zone Tibial Plateau PTOA Risk & OpenLESS Screening', 14, y);
+    y += 4.8;
     doc.setFont('helvetica', 'normal');
-    if (m.rationales[0]) {
-      const rLines = doc.splitTextToSize(`• ${m.rationales[0]}`, 178);
-      doc.text(rLines, 17, y);
-      y += rLines.length * 3.8 + 1.5;
-    }
-  }
-  y += 4;
+    doc.setFontSize(8.4);
+    const zEntries = Object.entries(d.ptoa.zones)
+      .map(([kZ, vZ]) => `${kZ}: ${vZ.pressureMpa} MPa`)
+      .join(' | ');
+    doc.text(pdfSafe(zEntries), 14, y);
+    y += 4.3;
+    const mriLines = doc.splitTextToSize(pdfSafe(`MRI Bone Bruise Match: ${d.ptoa.mriBoneBruiseMatch}`), 182);
+    doc.text(mriLines, 14, y);
+    y += mriLines.length * 3.8 + 2.5;
+    doc.text(
+      pdfSafe(`OpenLESS 7-Item Score: ${d.openLess.errorCount} / ${d.openLess.totalItems} Errors (${d.openLess.overallRisk})`),
+      14,
+      y
+    );
 
-  // PTOA + OpenLESS
-  if (y > 235) {
+    // -----------------------------------------------------------------------
+    // PAGE 2: Synchronized Key Video Frames & 3D MuJoCo Biomechanical Twin
+    // -----------------------------------------------------------------------
     doc.addPage();
-    y = 18;
-  }
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text('4. 6-Zone Tibial Plateau PTOA Risk & OpenLESS Screening', 14, y);
-  y += 5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const zEntries = Object.entries(d.ptoa.zones)
-    .map(([kZ, vZ]) => `${kZ}: ${vZ.pressureMpa} MPa`)
-    .join(' | ');
-  doc.text(zEntries, 14, y);
-  y += 4.5;
-  const mriLines = doc.splitTextToSize(`MRI Bone Bruise Match: ${d.ptoa.mriBoneBruiseMatch}`, 182);
-  doc.text(mriLines, 14, y);
-  y += mriLines.length * 4 + 3;
-  doc.text(
-    `OpenLESS 7-Item Score: ${d.openLess.errorCount} / ${d.openLess.totalItems} Errors (${d.openLess.overallRisk})`,
-    14,
-    y
-  );
+    doc.setFillColor(15, 23, 42);
+    doc.rect(0, 0, 210, 20, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.text(pdfSafe(`Key Biomechanical Video Frames & 3D MuJoCo Twin - ${stem}`), 14, 13);
 
-  // Embed 3D snapshot if rendered
-  try {
-    const glCanvas = state.viewport3d?.renderer?.domElement;
-    if (glCanvas && y < 200) {
-      const imgData = glCanvas.toDataURL('image/png');
-      doc.addImage(imgData, 'PNG', 14, y + 6, 95, 58);
+    let yP2 = 26;
+    doc.setTextColor(15, 23, 42);
+    for (const cap of keyCaptures) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.8);
+      doc.text(
+        pdfSafe(
+          `${cap.label} | Frame #${cap.frameIdx} (t = ${cap.tReal.toFixed(3)} s, ${cap.tRelMs >= 0 ? '+' : ''}${cap.tRelMs.toFixed(0)} ms rel. IC)`
+        ),
+        14,
+        yP2
+      );
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.4);
+      doc.text(
+        pdfSafe(
+          `Knee Flex: ${cap.kneeFlexInj.toFixed(1)}° | Knee Valgus: ${cap.kneeValgusInj.toFixed(1)}° | Trunk: ${cap.trunkInclination.toFixed(1)}°`
+        ),
+        14,
+        yP2 + 4.3
+      );
+
+      const imgTop = yP2 + 6.5;
+      if (cap.img2d) {
+        doc.addImage(cap.img2d, 'JPEG', 14, imgTop, 88, 52);
+      }
+      if (cap.img3d) {
+        doc.addImage(cap.img3d, 'PNG', 108, imgTop, 88, 52);
+      }
+      doc.setFontSize(7.6);
+      doc.setTextColor(71, 85, 105);
+      doc.text('2D Monocular Pose Frame', 14, imgTop + 55.5);
+      doc.text('Synchronized 3D MuJoCo Biomechanical Twin', 108, imgTop + 55.5);
+      doc.setTextColor(15, 23, 42);
+
+      yP2 += 82;
     }
-  } catch (_) {
-    // Ignore tainted canvas if any
-  }
 
-  const slug = (state.activeDemoId || 'custom').replace(/[^a-z0-9_-]/gi, '_');
-  doc.save(`LTU_EBL_Biomechanics_${slug}.pdf`);
+    // -----------------------------------------------------------------------
+    // PAGE 3: Time-Series Kinematics, MuJoCo Kinetics & Stiffness Sweep Graphs
+    // -----------------------------------------------------------------------
+    doc.addPage();
+    doc.setFillColor(15, 23, 42);
+    doc.rect(0, 0, 210, 20, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.text(pdfSafe(`Synchronized Biomechanical Curves & Parametric Transfer - ${stem}`), 14, 13);
+
+    const chartSpecs = [
+      { id: 'chart-kinematics', title: 'A. Joint Kinematics Time-Series (ISB / Grood & Suntay)', h: 66 },
+      { id: 'chart-kinetics', title: 'B. MuJoCo 500 Hz Joint Kinetics & Meyer Lab Thresholds', h: 66 },
+      { id: 'chart-button-sweep', title: 'C. Button et al. (2013) Footwear Stiffness Transfer Curve', h: 62 },
+    ];
+
+    let yP3 = 27;
+    doc.setTextColor(15, 23, 42);
+    for (const cs of chartSpecs) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.text(pdfSafe(cs.title), 14, yP3);
+      const dataUrl = captureChartOnWhite(cs.id);
+      if (dataUrl) {
+        doc.addImage(dataUrl, 'PNG', 14, yP3 + 2.5, 182, cs.h);
+      }
+      yP3 += cs.h + 12;
+    }
+
+    doc.save(`LTU_EBL_Report_${stem}.pdf`);
+  } finally {
+    seekToFrame(savedFrameIdx);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevBtnText;
+    }
+  }
 }
 
 // ============================================================================
@@ -2146,6 +2373,7 @@ function wireEvents() {
     state.activeTitle = `Uploaded Video — ${file.name}`;
     state.activeSubtitle = 'User-uploaded monocular clip';
     state.sourceType = 'upload';
+    state.sourceFilename = file.name;
     state.targetNormPt = null;
     state.icIndexOverride = null;
     updateTargetLockReadout();

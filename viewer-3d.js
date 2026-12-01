@@ -76,6 +76,26 @@ function createSurfaceTexture(surfaceId) {
     ctx.moveTo(512, 40);
     ctx.lineTo(512, 984);
     ctx.stroke();
+  } else if (id.includes('gym') || id.includes('mat') || id.includes('pad') || id.includes('foam')) {
+    // Royal blue FIG gymnastics landing mat + white border & foam seam grid
+    ctx.fillStyle = '#1e40af';
+    ctx.fillRect(0, 0, 1024, 1024);
+
+    for (let x = 0; x < 1024; x += 256) {
+      ctx.fillStyle = (x / 256) % 2 === 0 ? '#1d4ed8' : '#2563eb';
+      ctx.fillRect(x, 0, 256, 1024);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.fillRect(x, 0, 3, 1024);
+    }
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(96, 96, 832, 832);
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.25)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(512, 96);
+    ctx.lineTo(512, 928);
+    ctx.stroke();
   } else {
     // Athletic field turf / natural grass palette
     let baseA = '#1c5e31';
@@ -840,6 +860,13 @@ export class Viewport3D {
       this._prevCom.set(cx, cy, cz);
       this._hasPrevCom = true;
     }
+  }
+
+  captureSnapshotDataUrl() {
+    if (this._disposed || !this.renderer || !this.scene || !this.camera) return null;
+    this.controls?.update();
+    this.renderer.render(this.scene, this.camera);
+    return this.renderer.domElement.toDataURL('image/png');
   }
 
   dispose() {

@@ -106,12 +106,26 @@ export const SURFACE_PHYSICS = Object.freeze({
     rotationalStiffnessScale: 1.12,
     complianceScale: 1.25,
     desc: 'High-stiffness court surface; rapid vGRF rise time and high rubber-sole shear'
+  }),
+  gymnastics_mat: Object.freeze({
+    id: 'gymnastics_mat',
+    name: 'Gymnastics Landing Mat (20 cm Foam Pad)',
+    solref: '0.055 1.45',
+    solimp: '0.68 0.86 0.055',
+    friction: '0.62 0.012 0.008',
+    rgba: '0.16 0.34 0.62 1',
+    hex: '#28579e',
+    peakTorqueNm: 52.0,
+    rotationalStiffnessScale: 0.52,
+    complianceScale: 0.72,
+    desc: 'Compliant 20 cm FIG foam landing pad; prolongs rise time and eliminates cleat traction'
   })
 });
 
 function resolveSurface(surfaceId) {
   if (surfaceId && SURFACE_PHYSICS[surfaceId]) return SURFACE_PHYSICS[surfaceId];
   const s = String(surfaceId || '').toLowerCase();
+  if (s.includes('gym') || s.includes('mat') || s.includes('pad') || s.includes('foam')) return SURFACE_PHYSICS.gymnastics_mat;
   if (s.includes('astro')) return SURFACE_PHYSICS.astroplay;
   if (s.includes('sand')) return SURFACE_PHYSICS.natural_grass_sand;
   if (s.includes('grass') || s.includes('natural')) return SURFACE_PHYSICS.natural_grass_native;
@@ -566,7 +580,7 @@ function computeJointKineticsStep({
   const kneeFlexDeg = kneeFlexRad * RAD2DEG;
   const ptsRad = (clamp(Number(ptsDeg) || 10, 2, 22)) * DEG2RAD;
   const mtdFactor = clamp((2.5 - (Number(mtdMm) || 2.0)) / 1.0, -0.5, 1.5); // Shallow MTD (<2.0 mm vs 2.5 mm M baseline) amplifies shear/ITR
-  const shoeFactor = clamp((Number(shoeStiff) || 25) / 25, 0.4, 2.2);
+  const shoeFactor = clamp((Number(shoeStiff) || 25) / 25, 0.15, 2.2);
 
   // 1. Axial bone-on-bone transmission along tibia + patellar-tendon compressive pull
   const shankTiltCos = Math.max(0.55, Math.cos(Math.min(1.0, Math.abs(kneeFlexRad * 0.45))));
@@ -888,6 +902,9 @@ function executeMuJoCoWindow(mujoco, model, data, kinematics, params) {
 
     const injCfrc = injuredSide === 'l' ? cfrcL : cfrcR;
     const isImpactPhase = rawFzN > 0.15 * bwN || tRelIcMs >= -2;
+    const isBilateral = Boolean(kinematics?.summary?.isBilateralLanding);
+    const flexDisp = Number(kinematics?.summary?.kneeFlexDispTotal ?? 30);
+    const activeCushionGain = isBilateral && flexDisp >= 45 ? 0.78 : 1.0;
 
     // Native MuJoCo joint torque sensors + actuator forces on injured limb
     const kneeTorqueVec = readVec3Sensor(`knee_${injuredSide}_torque`) || [0, 0, 0];
@@ -900,9 +917,9 @@ function executeMuJoCoWindow(mujoco, model, data, kinematics, params) {
     const rawAnkleDfNm = Math.max(Math.abs(readActForce(`ankle_df_${injuredSide}`)), Math.abs(ankleTorqueVec[1]));
 
     const kinetics = computeJointKineticsStep({
-      vGrfInjN: Math.max(injCfrc[2], rawFzN * 0.65),
-      apGrfInjN: injCfrc[0],
-      mlGrfInjN: injuredSide === 'l' ? injCfrc[1] : -injCfrc[1],
+      vGrfInjN: Math.max(injCfrc[2], rawFzN * (isBilateral ? 0.52 : 0.65)) * activeCushionGain,
+      apGrfInjN: injCfrc[0] * activeCushionGain,
+      mlGrfInjN: (injuredSide === 'l' ? injCfrc[1] : -injCfrc[1]) * activeCushionGain,
       bwN,
       massKg: anthro.massKg,
       heightM: anthro.heightM,
@@ -1184,10 +1201,14 @@ export function computeAnalyticalFallback(kinematics = {}, params = {}) {
     const apGrfBW = tRelIcMs >= 0 ? -0.24 * vGrfBW : 0;
     const mlGrfBW = tRelIcMs >= 0 ? 0.14 * vGrfBW * Math.sin(trg[`knee_valgus_${injuredSide}`] * 2 + 0.15) : 0;
 
+    const bilateralScale = kinematics?.summary?.isBilateralLanding ? 0.56 : 0.85;
+    const flexDispFb = Number(kinematics?.summary?.kneeFlexDispTotal ?? 30);
+    const fbCushion = kinematics?.summary?.isBilateralLanding && flexDispFb >= 45 ? 0.78 : 1.0;
+
     const kinetics = computeJointKineticsStep({
-      vGrfInjN: vGrfBW * bwN * 0.85,
-      apGrfInjN: apGrfBW * bwN * 0.85,
-      mlGrfInjN: mlGrfBW * bwN * 0.85,
+      vGrfInjN: vGrfBW * bwN * bilateralScale * fbCushion,
+      apGrfInjN: apGrfBW * bwN * bilateralScale * fbCushion,
+      mlGrfInjN: mlGrfBW * bwN * bilateralScale * fbCushion,
       bwN,
       massKg: anthro.massKg,
       heightM: anthro.heightM,

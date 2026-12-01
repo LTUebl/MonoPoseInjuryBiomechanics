@@ -914,12 +914,28 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     frontal: { sag2d: 0.05, sag3d: 0.95, front2d: 0.75, front3d: 0.25 },
   }[cfg.cameraView] || { sag2d: 0.65, sag3d: 0.35, front2d: 0.15, front3d: 0.85 };
 
-  // Global 2D facing direction (+1 facing right, -1 facing left)
+  // Identify upright frames (shoulders above pelvis & ankles below pelvis in Y-down image coords)
+  // so gymnastics somersault / inverted flight frames never poison static anatomical axes.
+  const isUprightFrame = new Array(n).fill(false);
+  const uprightIndices = [];
+  for (let i = 0; i < n; i++) {
+    const p2 = lm2dFilt[i];
+    const pelvisY = 0.5 * (p2[LM_IDX.l_hip][1] + p2[LM_IDX.r_hip][1]);
+    const shoulderY = 0.5 * (p2[LM_IDX.l_shoulder][1] + p2[LM_IDX.r_shoulder][1]);
+    const maxAnkY = Math.max(p2[LM_IDX.l_ankle][1], p2[LM_IDX.r_ankle][1]);
+    if (pelvisY - shoulderY > 0.04 && maxAnkY > pelvisY) {
+      isUprightFrame[i] = true;
+      uprightIndices.push(i);
+    }
+  }
+  const refIndices = uprightIndices.length >= 4 ? uprightIndices : Array.from({ length: n }, (_, k) => k);
+
+  // Global 2D facing direction (+1 facing right, -1 facing left) & anatomical axes over upright frames
   const footDx2d = [];
   const noseDx2d = [];
   const hipLatDiff2d = [];
   const torsoZ3dSamples = [];
-  for (let i = 0; i < n; i++) {
+  for (const i of refIndices) {
     const p2 = lm2dFilt[i];
     const p3 = lm3dFilt[i];
     footDx2d.push(
@@ -966,7 +982,7 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
   const femur2dArr = [];
   const injHipIdx = cfg.injuredSide === 'left' ? LM_IDX.l_hip : LM_IDX.r_hip;
   const injKneeIdx = cfg.injuredSide === 'left' ? LM_IDX.l_knee : LM_IDX.r_knee;
-  for (let i = 0; i < n; i++) {
+  for (const i of refIndices) {
     femur3dArr.push(norm3(sub3(lm3dFilt[i][injKneeIdx], lm3dFilt[i][injHipIdx])));
     femur2dArr.push(
       Math.hypot(
@@ -1061,10 +1077,24 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       const shank2Sag = [ankle2Sag[0] - knee2Sag[0], ankle2Sag[1] - knee2Sag[1]];
       const trunkDown2Sag = [-trunkUp2Sag[0], -trunkUp2Sag[1]];
 
-      // Knee Flexion (+ flexion, - hyperextension)
-      const kneeFlex3 = -signedAngle2dDeg(thigh3Sag, shank3Sag);
-      const kneeFlex2 = -signedAngle2dDeg(thigh2Sag, shank2Sag);
-      const kneeFlex = viewWeights.sag2d * kneeFlex2 + viewWeights.sag3d * kneeFlex3;
+      // Knee Flexion (+ flexion, - hyperextension): use 3D geometric vector angle to prevent -165 deg
+      // frontal wraparound during deep squats while preserving genuine sagittal hyperextension (< 0 deg).
+      const uThigh3 = normalize3(thigh3, [0, -1, 0]);
+      const uShank3 = normalize3(shank3, [0, -1, 0]);
+      const geomFlex3 = Math.acos(clamp(dot3(uThigh3, uShank3), -1, 1)) * RAD_TO_DEG;
+      const thigh3SagLen = Math.hypot(thigh3Sag[0], thigh3Sag[1]);
+      const shank3SagLen = Math.hypot(shank3Sag[0], shank3Sag[1]);
+      const sagSigned3 = -signedAngle2dDeg(thigh3Sag, shank3Sag);
+      const isValidHyperExt3 =
+        geomFlex3 <= 38 && sagSigned3 < -3 && thigh3SagLen > 0.12 && shank3SagLen > 0.12;
+      const kneeFlex3 = isValidHyperExt3 ? -geomFlex3 : geomFlex3;
+      const kneeFlex2 = clamp(-signedAngle2dDeg(thigh2Sag, shank2Sag), -38, 155);
+      const sagFlexBlend = viewWeights.sag2d * kneeFlex2 + viewWeights.sag3d * kneeFlex3;
+      const kneeFlex = clamp(
+        isSagittalDom ? sagFlexBlend : 0.20 * kneeFlex2 + 0.80 * kneeFlex3,
+        -38,
+        155
+      );
 
       // Hip Flexion (+ flexion)
       const hipFlex3 = signedAngle2dDeg(trunkDown3Sag, thigh3Sag);
@@ -1121,10 +1151,13 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       const xShankAnt = normalize3(cross3(yShankUp, zRightShank), xAnt);
       const zShankLat = scale3(zRightShank, latSign);
 
-      // External foot rotation (TI_rot, + external)
+      // External foot rotation (TI_rot, + external) with depth-swap attenuation & physiological clamp
       const footFwd = dot3(sole3, xShankAnt);
       const footLat = dot3(sole3, zShankLat);
-      const footExternalRotEstDeg = Math.atan2(footLat, footFwd) * RAD_TO_DEG;
+      const rawFootErDeg = Math.atan2(footLat, footFwd) * RAD_TO_DEG;
+      const apSanity = clamp((footFwd + 0.25) / 0.40, 0, 1);
+      const distalConfScale = !isSagittalDom && visSeries[toeIdx][i] < 0.65 ? 0.65 : 1.0;
+      const footExternalRotEstDeg = clamp(rawFootErDeg * apSanity * distalConfScale, -55, 65);
 
       // Hindfoot eversion proxy (TI_ever, + eversion / calcaneus lateral rel. talus/ankle, - inversion)
       const heelRelAnkle3 = sub3(p3[heelIdx], p3[ankleIdx]);
@@ -1136,7 +1169,11 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       const heelRelAnkle2Lat = imgLatSign * (p2[heelIdx][0] - p2[ankleIdx][0]);
       const heelRelAnkle2Down = Math.max(0.01, p2[heelIdx][1] - p2[ankleIdx][1]);
       const eversion2 = Math.atan2(heelRelAnkle2Lat, heelRelAnkle2Down) * RAD_TO_DEG;
-      const footEversionEstDeg = viewWeights.front2d * eversion2 + viewWeights.front3d * eversion3;
+      const footEversionEstDeg = clamp(
+        viewWeights.front2d * eversion2 + viewWeights.front3d * eversion3,
+        -50,
+        40
+      );
 
       return {
         kneeFlex,
@@ -1234,11 +1271,36 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     ayAnkle[i] = (vyAnkle[i + 1] - vyAnkle[i - 1]) / (2 * dtReal);
   }
 
+  // Detect FIRST aerial somersault cluster (inverted torso >= 3 frames followed by sustained >= 3 upright recovery)
+  // so post-landing celebration flips/occlusions never shift auto-IC past the actual landing.
+  let invertedCount = 0;
+  let lastInvertedIdx = -1;
+  let uprightRunAfterFlip = 0;
+  const flipSearchLimit = Math.max(1, Math.floor(n * 0.85));
+  for (let i = 0; i < flipSearchLimit; i++) {
+    if (perFrame[i]._torsoDy2 < -0.04) {
+      if (invertedCount >= 3 && uprightRunAfterFlip >= 3) break;
+      invertedCount++;
+      lastInvertedIdx = i;
+      uprightRunAfterFlip = 0;
+    } else if (invertedCount >= 3 && isUprightFrame[i]) {
+      uprightRunAfterFlip++;
+    } else if (invertedCount < 3) {
+      uprightRunAfterFlip = 0;
+    }
+  }
+  const firstUprightAfterFlip =
+    invertedCount >= 3 ? perFrame.findIndex((_, idx) => idx > lastInvertedIdx && isUprightFrame[idx]) : -1;
+  const hasSomersault = invertedCount >= 3 && firstUprightAfterFlip > 0;
+
   // Locate highest airborne/prep point (apexIdx)
   let apexIdx = 0;
   let bestApexScore = -Infinity;
-  const apexSearchEnd = Math.max(1, Math.floor(n * 0.85));
-  for (let i = 0; i < apexSearchEnd; i++) {
+  const apexSearchStart = hasSomersault ? Math.max(0, lastInvertedIdx) : 0;
+  const apexSearchEnd = hasSomersault
+    ? Math.min(n - 1, firstUprightAfterFlip + Math.max(2, Math.round(0.25 * fsVideo)))
+    : Math.max(1, Math.floor(n * 0.85));
+  for (let i = apexSearchStart; i <= apexSearchEnd; i++) {
     const score = 0.6 * pelvisUp[i] + 0.4 * ankleUp[i];
     if (score > bestApexScore) {
       bestApexScore = score;
@@ -1262,18 +1324,34 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     }
     apexIdx = preApex;
   } else {
-    // Auto-detect IC following apex: maximum upward braking acceleration near floor baseline
-    // Bound search within 1.0 s after apex when vertical jump excursion is present so post-fall frames are excluded
-    const searchStart = Math.min(n - 1, apexIdx + 1);
-    const searchEnd = ankleRange > 0.04
+    // Auto-detect IC following apex (or immediately after somersault recovery):
+    // maximum upward braking acceleration near floor baseline on an upright posture.
+    const searchStart = hasSomersault
+      ? firstUprightAfterFlip
+      : Math.min(n - 1, apexIdx + 1);
+    const searchEnd = hasSomersault
+      ? Math.min(n - 1, firstUprightAfterFlip + Math.max(4, Math.round(1.0 * fsVideo)))
+      : ankleRange > 0.04
       ? Math.min(n - 1, apexIdx + Math.max(4, Math.round(1.0 * fsVideo)))
       : n - 1;
+    // Lock onto initial floor touchdown (within ~80 ms of first reaching floor baseline)
+    let tdCap = searchEnd;
+    if (ankleRange > 0.04) {
+      for (let i = searchStart; i <= searchEnd; i++) {
+        const fp = 1 - Math.min(1, (ankleUp[i] - minAnkleUp) / ankleRange);
+        if (fp >= 0.72 && isUprightFrame[i]) {
+          tdCap = Math.min(searchEnd, i + Math.max(1, Math.round(0.08 * fsVideo)));
+          break;
+        }
+      }
+    }
     let bestIcScore = -Infinity;
-    for (let i = searchStart; i <= searchEnd; i++) {
+    for (let i = searchStart; i <= tdCap; i++) {
       const floorProximity = 1 - Math.min(1, (ankleUp[i] - minAnkleUp) / ankleRange);
       const decelScore = Math.max(0, ayAnkle[i]);
       const descendingBonus = vyAnkle[Math.max(0, i - 1)] < 0 ? 1.35 : 0.55;
-      const combined = floorProximity * floorProximity * (0.25 + decelScore) * descendingBonus;
+      const uprightWeight = isUprightFrame[i] ? 1.0 : hasSomersault ? 0.05 : 0.15;
+      const combined = floorProximity * floorProximity * (0.25 + decelScore) * descendingBonus * uprightWeight;
       if (combined > bestIcScore) {
         bestIcScore = combined;
         icIdx = i;
@@ -1509,10 +1587,26 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     };
   });
 
-  // Compute P1, P2, P3 kinematic summary metrics
+  // Bilateral vs single-leg stance detection at IC (ankle Y offset relative to femur length)
+  const ankYDiffIc = Math.abs(lm2dFilt[icIdx][LM_IDX.l_ankle][1] - lm2dFilt[icIdx][LM_IDX.r_ankle][1]);
+  const isBilateralLanding = ankYDiffIc < 0.24 * medFemur2d;
+
+  // Compute P1, P2, P3 kinematic summary metrics (extend flexion ROM search to 0.65 s for deep squat absorption)
   const p2Slice = cleanFrames.slice(icIdx, p2EndIdx + 1);
   const p3Slice = cleanFrames.slice(Math.min(n - 1, p2EndIdx + 1), postSearchEnd + 1);
   const allPostSlice = cleanFrames.slice(icIdx, postSearchEnd + 1);
+  const flexSearchEnd = Math.min(n - 1, icIdx + Math.ceil(0.65 / dtReal));
+  const flexPostAll = cleanFrames.slice(icIdx, flexSearchEnd + 1);
+  const reliableFlexSlice = flexPostAll.filter((f) => f.trackingReliable !== false);
+  const flexSlice = reliableFlexSlice.length >= 2 ? reliableFlexSlice : flexPostAll;
+  let peakFlexIdx = icIdx;
+  let bestFlex = -Infinity;
+  for (let i = icIdx; i <= flexSearchEnd; i++) {
+    if (cleanFrames[i].trackingReliable !== false && cleanFrames[i].kneeFlexInj > bestFlex) {
+      bestFlex = cleanFrames[i].kneeFlexInj;
+      peakFlexIdx = i;
+    }
+  }
 
   const maxOf = (arr, fn) => (arr.length ? Math.max(...arr.map(fn)) : 0);
   const minOf = (arr, fn) => (arr.length ? Math.min(...arr.map(fn)) : 0);
@@ -1562,11 +1656,13 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       p2EndIdx,
       collapseIdx,
       peakValgusIdx,
+      peakFlexIdx,
       takeoffIdx,
       overlayStartIdx,
       overlayEndIdx,
       fallenStartIdx,
       heelStrikeAtIc,
+      isBilateralLanding,
       icTimeSec: cleanFrames[icIdx].t,
       icTimeRealSec: cleanFrames[icIdx].tReal,
       p2WindowRealMs: (cleanFrames[p2EndIdx].tReal - cleanFrames[icIdx].tReal) * 1000,
@@ -1575,9 +1671,9 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     summary: {
       kneeFlexAtIc: cleanFrames[icIdx].kneeFlexInj,
       minKneeFlexPost: minOf(allPostSlice, (f) => f.kneeFlexInj),
-      maxKneeFlexPost: maxOf(allPostSlice, (f) => f.kneeFlexInj),
+      maxKneeFlexPost: maxOf(flexSlice, (f) => f.kneeFlexInj),
       kneeFlexDispP2: maxOf(p2Slice, (f) => f.kneeFlexInj) - cleanFrames[icIdx].kneeFlexInj,
-      kneeFlexDispTotal: maxOf(allPostSlice, (f) => f.kneeFlexInj) - cleanFrames[icIdx].kneeFlexInj,
+      kneeFlexDispTotal: maxOf(flexSlice, (f) => f.kneeFlexInj) - cleanFrames[icIdx].kneeFlexInj,
       kneeValgusAtIc: cleanFrames[icIdx].kneeValgusInj,
       maxValgusP2: maxOf(p2Slice, (f) => f.kneeValgusInj),
       deltaValgusP2: maxOf(p2Slice, (f) => f.deltaValgusFromIc),
@@ -1595,6 +1691,7 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       maxInversionPost: maxOf(footPostFrames, (f) => -f.footEversionEstDeg),
       peakInversionVelDegS,
       heelStrikeAtIc,
+      isBilateralLanding,
     },
   };
 }

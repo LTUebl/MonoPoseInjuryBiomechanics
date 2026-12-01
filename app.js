@@ -68,6 +68,10 @@ const state = {
   benchmarks: {},
   isExtracting: false,
   hasRenderedMath: false,
+  overlayMode: 'window', // 'window' | 'valid' | 'off'
+  showRoiBox: false,
+  cachedFrameTimes: [],
+  cachedPoseTimesMs: [],
 };
 
 // Skeleton bone connections in 13-keypoint LANDMARK_NAMES order
@@ -586,6 +590,8 @@ async function recomputePipeline({ jumpToIc = false } = {}) {
   });
 
   state.physics = physics;
+  state.cachedFrameTimes = kinematics.frames.map((f) => f.t);
+  state.cachedPoseTimesMs = Array.isArray(physics.pose3d) ? physics.pose3d.map((s) => s.tRelIcMs) : [];
 
   setProgress(96, 'Scoring Meyer Lab K1–K5 / A1–A3 & 6-zone PTOA…');
   const diagnosis = evaluateInjuryMechanisms(kinematics, physics, cfg);
@@ -687,6 +693,14 @@ function updateScrubberBounds() {
   $('marker-ic-pin').style.left = `${icPct.toFixed(1)}%`;
   $('marker-collapse-pin').style.left = `${colPct.toFixed(1)}%`;
 
+  const winBand = $('scrubber-window-band');
+  if (winBand && n > 1) {
+    const wsPct = ((k.events.overlayStartIdx ?? 0) / (n - 1)) * 100;
+    const wePct = ((k.events.overlayEndIdx ?? n - 1) / (n - 1)) * 100;
+    winBand.style.left = `${wsPct.toFixed(1)}%`;
+    winBand.style.width = `${Math.max(1.5, wePct - wsPct).toFixed(1)}%`;
+  }
+
   $('ic-frame-readout').textContent =
     state.icIndexOverride != null ? `IC: #${k.events.icIdx} (Manual)` : `IC: #${k.events.icIdx} (Auto)`;
 }
@@ -713,7 +727,86 @@ function classifyPhase(tRelIcMs) {
   return { code: 'P3', label: 'P3 Post-Rupture / Collapse', cls: 'phase-p3' };
 }
 
-function renderStudioAtFrame(frameIdx) {
+function interpolateVec3(a, b, alpha, fallback = [0, 0, 0]) {
+  const va = a || b || fallback;
+  const vb = b || a || fallback;
+  return [
+    va[0] + (vb[0] - va[0]) * alpha,
+    va[1] + (vb[1] - va[1]) * alpha,
+    va[2] + (vb[2] - va[2]) * alpha,
+  ];
+}
+
+function nlerpQuat(qa, qb, alpha) {
+  if (!qa && !qb) return [0, 0, 0, 1];
+  const a = qa || qb;
+  const b = qb || qa;
+  const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  const sign = dot < 0 ? -1 : 1;
+  const x = a[0] + (b[0] * sign - a[0]) * alpha;
+  const y = a[1] + (b[1] * sign - a[1]) * alpha;
+  const z = a[2] + (b[2] * sign - a[2]) * alpha;
+  const w = a[3] + (b[3] * sign - a[3]) * alpha;
+  const invLen = 1 / Math.max(1e-8, Math.hypot(x, y, z, w));
+  return [x * invLen, y * invLen, z * invLen, w * invLen];
+}
+
+function interpolatePose3d(pose3d, poseTimesMs, tQueryMs) {
+  if (!Array.isArray(pose3d) || pose3d.length === 0) return null;
+  if (pose3d.length === 1 || !poseTimesMs || poseTimesMs.length !== pose3d.length) return pose3d[0];
+  if (tQueryMs <= poseTimesMs[0]) return pose3d[0];
+  const last = pose3d.length - 1;
+  if (tQueryMs >= poseTimesMs[last]) return pose3d[last];
+
+  let lo = 0;
+  let hi = last;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (poseTimesMs[mid] <= tQueryMs) lo = mid;
+    else hi = mid;
+  }
+  const span = poseTimesMs[hi] - poseTimesMs[lo];
+  const alpha = span > 1e-4 ? Math.max(0, Math.min(1, (tQueryMs - poseTimesMs[lo]) / span)) : 0;
+  const p0 = pose3d[lo];
+  const p1 = pose3d[hi];
+
+  const bodies = {};
+  const keys = Object.keys(p0.bodies || {});
+  for (const name of keys) {
+    const b0 = p0.bodies?.[name];
+    const b1 = p1.bodies?.[name];
+    if (!b0 && !b1) continue;
+    bodies[name] = {
+      pos: interpolateVec3(b0?.pos, b1?.pos, alpha),
+      quat: nlerpQuat(b0?.quat, b1?.quat, alpha),
+    };
+  }
+
+  return {
+    tReal: p0.tReal + (p1.tReal - p0.tReal) * alpha,
+    tRelIcMs: tQueryMs,
+    bodies,
+    grfVecL: interpolateVec3(p0.grfVecL, p1.grfVecL, alpha),
+    grfVecR: interpolateVec3(p0.grfVecR, p1.grfVecR, alpha),
+    com: interpolateVec3(p0.com, p1.com, alpha),
+    cop: interpolateVec3(p0.cop, p1.cop, alpha),
+    mode: alpha < 0.5 ? p0.mode : p1.mode,
+  };
+}
+
+function formatOverlayStatus(fr, shouldDraw) {
+  if (state.overlayMode === 'off') return 'Clean Video · Overlay Off';
+  if (shouldDraw) return 'Overlay Active';
+  const r = fr?.suppressReason;
+  if (r === 'fallen') return 'Clean Video · Post-Fall';
+  if (r === 'player_jump') return 'Clean Video · Tracking Guard';
+  if (r === 'low_confidence') return 'Clean Video · Low Conf.';
+  if (r === 'pre_jump') return 'Clean Video · Pre-Jump';
+  if (r === 'post_window') return 'Clean Video · Post-Landing';
+  return 'Clean Video';
+}
+
+function renderStudioAtFrame(frameIdx, continuousTRelMs = null) {
   const k = state.kinematics;
   const p = state.physics;
   if (!k || !k.frames.length) return;
@@ -723,9 +816,10 @@ function renderStudioAtFrame(frameIdx) {
   const fr = k.frames[idx];
   const raw = state.rawFrames[idx] || {};
   const tRelMs = k.tRelIcMs[idx];
+  const tQueryMs = Number.isFinite(continuousTRelMs) ? continuousTRelMs : tRelMs;
   const phase = classifyPhase(tRelMs);
 
-  // Scrubber & HUD
+  // Scrubber & external telemetry chips (never occluding video pixels)
   $('frame-scrubber').value = idx;
   $('scrubber-frame-label').textContent = `Frame ${idx} / ${k.frames.length - 1}`;
   $('scrubber-time-label').textContent =
@@ -738,27 +832,62 @@ function renderStudioAtFrame(frameIdx) {
   $('hud-knee-flex').textContent = `${fr.kneeFlexInj.toFixed(1)}°`;
   $('hud-knee-valgus').textContent = `${fr.kneeValgusInj.toFixed(1)}° (${fr.deltaValgusFromIc >= 0 ? '+' : ''}${fr.deltaValgusFromIc.toFixed(1)}°)`;
   $('hud-trunk').textContent = `${fr.trunkInclination >= 0 ? '+' : ''}${fr.trunkInclination.toFixed(1)}°`;
+  $('hud-com-bos').textContent = fr.comBosNorm.toFixed(2);
   $('hud-t-rel').textContent = `${tRelMs >= 0 ? '+' : ''}${tRelMs.toFixed(0)} ms`;
 
-  // Render 2D Canvas Overlay
-  drawPoseOverlayCanvas(raw, fr, k.config.injuredSide);
+  // Gate 2D overlay based on overlayMode, Analysis Window, and IC-anchored reliability guard
+  const isReliable = fr.trackingReliable !== false;
+  const inWin = fr.inAnalysisWindow !== false;
+  const shouldDrawOverlay =
+    state.overlayMode === 'off'
+      ? false
+      : state.overlayMode === 'valid'
+      ? isReliable
+      : isReliable && inWin;
 
-  // Update 3D Viewport
+  const overlayBadge = $('hud-overlay-status');
+  if (overlayBadge) {
+    overlayBadge.textContent = formatOverlayStatus(fr, shouldDrawOverlay);
+  }
+
+  // Render 2D Canvas Overlay (clean unobstructed video when suppressed)
+  drawPoseOverlayCanvas(raw, fr, k.config.injuredSide, shouldDrawOverlay);
+
+  // Update 3D Viewport across FULL video duration with quaternion/vector interpolation
   if (state.viewport3d && p && p.pose3d && p.pose3d.length > 0) {
-    const poseTimes = p.pose3d.map((s) => s.tRelIcMs);
-    const p3Idx = findNearestIndex(poseTimes, tRelMs);
-    const kinIdx = findNearestIndex(p.tRelIcMs, tRelMs);
+    const poseTimesMs = state.cachedPoseTimesMs.length === p.pose3d.length
+      ? state.cachedPoseTimesMs
+      : p.pose3d.map((s) => s.tRelIcMs);
+    const interpPose = interpolatePose3d(p.pose3d, poseTimesMs, tQueryMs);
+    const [cwStart, cwEnd] = p.contactWindowMs || [-150, 450];
+    const inContactWin = tQueryMs >= cwStart && tQueryMs <= cwEnd;
+    const kinIdx = findNearestIndex(p.tRelIcMs, tQueryMs);
 
-    state.viewport3d.updateFrame(p.pose3d[p3Idx], {
+    state.viewport3d.updateFrame(interpPose, {
       injuredSide: k.config.injuredSide,
-      tfCompression_kN: p.tfCompression_kN[kinIdx],
-      extKAM_Nm: p.extKAM_Nm[kinIdx],
-      ats_N: p.ats_N[kinIdx],
-      itr_Nm: p.itr_Nm[kinIdx],
-      ankleErTorque_Nm: p.ankleErTorque_Nm[kinIdx],
-      ankleDfMoment_Nm: p.ankleDfMoment_Nm[kinIdx],
-      copPos: p.copPos[kinIdx],
+      tfCompression_kN: inContactWin ? p.tfCompression_kN[kinIdx] : 0,
+      extKAM_Nm: inContactWin ? p.extKAM_Nm[kinIdx] : 0,
+      ats_N: inContactWin ? p.ats_N[kinIdx] : 0,
+      itr_Nm: inContactWin ? p.itr_Nm[kinIdx] : 0,
+      ankleErTorque_Nm: inContactWin ? p.ankleErTorque_Nm[kinIdx] : 0,
+      ankleDfMoment_Nm: inContactWin ? p.ankleDfMoment_Nm[kinIdx] : 0,
+      copPos: interpPose?.cop || p.copPos[kinIdx],
     });
+
+    const syncBadge = $('three-sync-badge');
+    if (syncBadge) {
+      const m = interpPose?.mode || 'kinematic';
+      if (m === 'mujoco-contact') {
+        syncBadge.textContent = '500 Hz MuJoCo Contact';
+        syncBadge.className = 'mono-pill sync-badge-contact';
+      } else if (m === 'post-fall-hold') {
+        syncBadge.textContent = 'Post-Fall Hold';
+        syncBadge.className = 'mono-pill sync-badge-hold';
+      } else {
+        syncBadge.textContent = 'Full-Clip Sync';
+        syncBadge.className = 'mono-pill sync-badge-clean';
+      }
+    }
   }
 
   // Update Chart.js vertical cursor without full re-animation
@@ -772,7 +901,7 @@ function renderStudioAtFrame(frameIdx) {
   }
 }
 
-function drawPoseOverlayCanvas(rawFrame, kinFrame, injuredSide) {
+function drawPoseOverlayCanvas(rawFrame, kinFrame, injuredSide, shouldDrawOverlay = true) {
   const canvas = $('pose-overlay-canvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
@@ -813,13 +942,15 @@ function drawPoseOverlayCanvas(rawFrame, kinFrame, injuredSide) {
     }
   }
 
+  if (!shouldDrawOverlay) return;
+
   const lm = rawFrame?.lm2d;
   if (!lm || lm.length < LANDMARK_NAMES.length) return;
 
   const toPx = (idx) => [ox + lm[idx][0] * dw, oy + lm[idx][1] * dh, lm[idx][2] ?? 1];
 
-  // 1. Tracked Athlete ROI Bounding Box
-  if (Array.isArray(rawFrame.bbox) && rawFrame.bbox.length === 4) {
+  // 1. Optional Tracked Athlete ROI Bounding Box (toggled off by default to keep video clear)
+  if (state.showRoiBox && Array.isArray(rawFrame.bbox) && rawFrame.bbox.length === 4) {
     const [bx1, by1, bx2, by2] = rawFrame.bbox;
     ctx.save();
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
@@ -914,19 +1045,10 @@ function drawPoseOverlayCanvas(rawFrame, kinFrame, injuredSide) {
     ctx.strokeStyle = '#0f172a';
     ctx.stroke();
   }
-
-  // Highlight COM_BOS ratio label on canvas
-  ctx.save();
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
-  ctx.fillRect(10, 10, 195, 24);
-  ctx.fillStyle = '#fbbf24';
-  ctx.font = '600 11px JetBrains Mono, monospace';
-  ctx.fillText(`COM_BOS/L_fem: ${kinFrame.comBosNorm.toFixed(2)}`, 18, 26);
-  ctx.restore();
 }
 
 // ============================================================================
-// PLAYBACK ENGINE (HYBRID VIDEO + FRAME TIMER)
+// PLAYBACK ENGINE (CONTINUOUS VIDEO CLOCK + FULL-CLIP 3D SYNC)
 // ============================================================================
 
 function togglePlayback() {
@@ -941,6 +1063,7 @@ function startPlayback() {
   if (!state.kinematics?.frames?.length) return;
   const k = state.kinematics;
   const n = k.frames.length;
+  const frameTimes = state.cachedFrameTimes.length === n ? state.cachedFrameTimes : k.frames.map((f) => f.t);
 
   // Restart if at end
   if (state.currentFrameIdx >= n - 1) {
@@ -955,15 +1078,24 @@ function startPlayback() {
 
   const video = $('studio-video');
   const canUseVideoClock = video && video.readyState >= 2 && video.duration > 0;
+  let videoPlayActive = false;
   if (canUseVideoClock) {
     try {
       video.currentTime = k.frames[state.currentFrameIdx].t;
       video.playbackRate = state.playbackSpeed;
-      video.play().catch(() => {});
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(() => { videoPlayActive = true; }).catch(() => { videoPlayActive = false; });
+      } else {
+        videoPlayActive = !video.paused;
+      }
     } catch (_) {
-      // Fallback to RAF timer
+      videoPlayActive = false;
     }
   }
+
+  const slowMo = k.config.slowMoFactor || 1.0;
+  const icRealSec = k.events.icTimeRealSec || 0;
 
   const stepLoop = (now) => {
     if (!state.isPlaying) return;
@@ -971,17 +1103,20 @@ function startPlayback() {
     state.lastTickTs = now;
 
     let nextIdx = state.currentFrameIdx;
-    if (canUseVideoClock && !video.paused && !video.ended) {
+    let continuousTRelMs = null;
+
+    if (canUseVideoClock && videoPlayActive && !video.paused && !video.ended) {
       const vt = video.currentTime;
-      const frameTimes = k.frames.map((f) => f.t);
+      state.simTimeSec = vt;
       nextIdx = findNearestIndex(frameTimes, vt);
+      continuousTRelMs = (vt * slowMo - icRealSec) * 1000;
     } else {
       state.simTimeSec += dtWall * state.playbackSpeed;
-      const frameTimes = k.frames.map((f) => f.t);
       nextIdx = findNearestIndex(frameTimes, state.simTimeSec);
+      continuousTRelMs = (state.simTimeSec * slowMo - icRealSec) * 1000;
     }
 
-    renderStudioAtFrame(nextIdx);
+    renderStudioAtFrame(nextIdx, continuousTRelMs);
 
     if (nextIdx >= n - 1 || (canUseVideoClock && video.ended)) {
       stopPlayback();
@@ -2095,7 +2230,12 @@ function wireEvents() {
     seekToFrame(parseInt(e.target.value, 10) || 0);
   });
 
-  // Manual IC Frame Override
+  // Manual IC Frame Override & Jump IC
+  $('btn-jump-ic')?.addEventListener('click', () => {
+    if (!state.kinematics) return;
+    stopPlayback();
+    seekToFrame(state.kinematics.events.icIdx);
+  });
   $('btn-ic-minus')?.addEventListener('click', () => {
     if (!state.kinematics) return;
     const cur = state.icIndexOverride ?? state.kinematics.events.icIdx;
@@ -2111,6 +2251,42 @@ function wireEvents() {
   $('btn-ic-auto')?.addEventListener('click', () => {
     state.icIndexOverride = null;
     recomputePipeline({ jumpToIc: false });
+  });
+
+  // 2D Pose Overlay mode & ROI toggle
+  $('pose-overlay-mode')?.addEventListener('change', (e) => {
+    state.overlayMode = e.target.value || 'window';
+    renderStudioAtFrame(state.currentFrameIdx);
+  });
+  $('ov-roi-box')?.addEventListener('change', (e) => {
+    state.showRoiBox = Boolean(e.target.checked);
+    renderStudioAtFrame(state.currentFrameIdx);
+  });
+
+  // Keyboard shortcuts for Studio (Space = Play/Pause, Left/Right = Step +-1, I = Jump IC)
+  window.addEventListener('keydown', (e) => {
+    const studioActive = $('tab-studio')?.classList.contains('active');
+    if (!studioActive) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlayback();
+    } else if (e.code === 'ArrowLeft') {
+      e.preventDefault();
+      stopPlayback();
+      seekToFrame(state.currentFrameIdx - 1);
+    } else if (e.code === 'ArrowRight') {
+      e.preventDefault();
+      stopPlayback();
+      seekToFrame(state.currentFrameIdx + 1);
+    } else if (e.code === 'KeyI') {
+      e.preventDefault();
+      if (state.kinematics) {
+        stopPlayback();
+        seekToFrame(state.kinematics.events.icIdx);
+      }
+    }
   });
 
   // 3D Viewport camera presets & overlay toggles

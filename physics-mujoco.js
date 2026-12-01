@@ -970,7 +970,95 @@ function executeMuJoCoWindow(mujoco, model, data, kinematics, params) {
     });
   }
 
-  return formatSimulationOutput('mujoco-wasm', dt, rawSamples);
+  // Evaluate ground-referenced MuJoCo kinematics for frames outside the 500 Hz impact window
+  const allFootGeoms = [
+    'geom_l_heel', 'geom_l_midfoot', 'geom_l_forefoot',
+    'geom_r_heel', 'geom_r_midfoot', 'geom_r_forefoot'
+  ];
+  const evalMuJoCoKinematicPose = (tRealQuery, liftM, modeTag, blendRef, blendWeight) => {
+    const targets = sampleKinematicTargets(kinematics, tRealQuery, degToRad);
+    data.qpos[0] = 0;
+    data.qpos[1] = 0;
+    data.qpos[2] = 1.10;
+    data.qpos[3] = 1; data.qpos[4] = 0; data.qpos[5] = 0; data.qpos[6] = 0;
+    setTargets(targets, true);
+    mujoco.mj_forward(model, data);
+
+    let minZ = Infinity;
+    for (const gName of allFootGeoms) {
+      const gId = geomIdx[gName];
+      if (gId != null && data.geom_xpos) {
+        const gRadius = model.geom_size ? model.geom_size[gId * 3] : 0.022;
+        const zb = data.geom_xpos[gId * 3 + 2] - gRadius;
+        if (zb < minZ) minZ = zb;
+      }
+    }
+    if (!Number.isFinite(minZ)) minZ = 0.05;
+    data.qpos[2] = Math.max(0.45, 1.10 - minZ + Math.max(0, liftM));
+    mujoco.mj_forward(model, data);
+
+    const bodies = {};
+    for (const bName of trackedBodyKeys) {
+      const bId = bodyIdx[bName];
+      if (bId == null) continue;
+      bodies[bName] = {
+        pos: mjPosToThree(data.xpos[bId * 3], data.xpos[bId * 3 + 1], data.xpos[bId * 3 + 2]),
+        quat: mjQuatToThree(
+          data.xquat[bId * 4],
+          data.xquat[bId * 4 + 1],
+          data.xquat[bId * 4 + 2],
+          data.xquat[bId * 4 + 3]
+        )
+      };
+    }
+
+    const comMj = readVec3Sensor('com_pos') || [data.xpos[1 * 3], data.xpos[1 * 3 + 1], data.xpos[1 * 3 + 2]];
+    let com = mjPosToThree(comMj[0], comMj[1], comMj[2]);
+    const injFootBody = bodies[`foot_${injuredSide}`];
+    let cop = injFootBody
+      ? [Number(injFootBody.pos[0].toFixed(4)), 0, Number(injFootBody.pos[2].toFixed(4))]
+      : [0, 0, 0];
+
+    if (blendRef && blendWeight > 0 && bodies.pelvis) {
+      const w = blendWeight * blendWeight * (3 - 2 * blendWeight);
+      const dx = (blendRef[0] - bodies.pelvis.pos[0]) * w;
+      const dy = (blendRef[1] - bodies.pelvis.pos[1]) * w;
+      const dz = (blendRef[2] - bodies.pelvis.pos[2]) * w;
+      for (const bName of Object.keys(bodies)) {
+        const bp = bodies[bName].pos;
+        bodies[bName].pos = [
+          Number((bp[0] + dx).toFixed(4)),
+          Number((bp[1] + dy).toFixed(4)),
+          Number((bp[2] + dz).toFixed(4))
+        ];
+      }
+      com = [Number((com[0] + dx).toFixed(4)), Number((com[1] + dy).toFixed(4)), Number((com[2] + dz).toFixed(4))];
+      cop = [Number((cop[0] + dx).toFixed(4)), 0, Number((cop[2] + dz).toFixed(4))];
+    }
+
+    return {
+      tReal: Number(tRealQuery.toFixed(4)),
+      tRelIcMs: Number(((tRealQuery - tIC) * 1000).toFixed(1)),
+      bodies,
+      grfVecL: [0, 0, 0],
+      grfVecR: [0, 0, 0],
+      com,
+      cop,
+      mode: modeTag
+    };
+  };
+
+  const fullPose3d = assembleFullPose3d({
+    kinematics,
+    rawSamples,
+    tIC,
+    tStart,
+    tEnd,
+    evalKinematicPose: evalMuJoCoKinematicPose
+  });
+  const contactWindowMs = [Number(((tStart - tIC) * 1000).toFixed(1)), Number(((tEnd - tIC) * 1000).toFixed(1))];
+
+  return formatSimulationOutput('mujoco-wasm', dt, rawSamples, fullPose3d, contactWindowMs);
 }
 
 // ============================================================================
@@ -1016,9 +1104,68 @@ export function computeAnalyticalFallback(kinematics = {}, params = {}) {
     ];
   };
 
+  const buildFkBodiesAndCom = (tRealQuery, flightLiftM, isPostFall) => {
+    const trg = sampleKinematicTargets(kinematics, tRealQuery, degToRad);
+    const tRel = (tRealQuery - tIC) * 1000;
+    const squatSink = tRel >= 0 && !isPostFall ? 0.14 * Math.sin(Math.min(Math.PI / 2, tRel / 180)) : 0;
+    const pelvisY = Math.max(0.55, anthro.lThigh + anthro.lShank + anthro.hAnkle - squatSink + flightLiftM - 0.04);
+
+    const buildSide = (side) => {
+      const sideSign = side === 'l' ? -1 : 1;
+      const hipPos = [0, pelvisY - 0.045, sideSign * anthro.hipHalfW];
+      const qHipFlex = qFromAxisAngle(0, 0, 1, trg[`hip_flex_${side}`]);
+      const qHipAdd = qFromAxisAngle(1, 0, 0, side === 'l' ? -trg[`hip_add_${side}`] : trg[`hip_add_${side}`]);
+      const qThigh = qMul(qHipFlex, qHipAdd);
+      const kneeOffset = rotateVec([0, -anthro.lThigh, 0], qThigh);
+      const kneePos = [hipPos[0] + kneeOffset[0], hipPos[1] + kneeOffset[1], hipPos[2] + kneeOffset[2]];
+
+      const qKneeFlex = qFromAxisAngle(0, 0, -1, trg[`knee_flex_${side}`]);
+      const qKneeValg = qFromAxisAngle(1, 0, 0, side === 'l' ? trg[`knee_valgus_${side}`] : -trg[`knee_valgus_${side}`]);
+      const qShank = qMul(qThigh, qMul(qKneeFlex, qKneeValg));
+      const ankleOffset = rotateVec([0, -anthro.lShank, 0], qShank);
+      const anklePos = [kneePos[0] + ankleOffset[0], kneePos[1] + ankleOffset[1], kneePos[2] + ankleOffset[2]];
+
+      const qAnkDf = qFromAxisAngle(0, 0, 1, trg[`ankle_df_${side}`]);
+      const qFoot = qMul(qShank, qAnkDf);
+
+      return { hipPos, qThigh, kneePos, qShank, anklePos, qFoot };
+    };
+
+    const fkL = buildSide('l');
+    const fkR = buildSide('r');
+    const lowestAnkleY = Math.min(fkL.anklePos[1], fkR.anklePos[1]);
+    const yShift = (anthro.hAnkle + flightLiftM) - lowestAnkleY;
+
+    const shiftY = (p) => [Number(p[0].toFixed(4)), Number((p[1] + yShift).toFixed(4)), Number(p[2].toFixed(4))];
+    const qTorso = qMul(qFromAxisAngle(0, 0, -1, trg.lumbar_flex), qFromAxisAngle(1, 0, 0, trg.lumbar_lat));
+
+    const pelvisPos = shiftY([0, pelvisY, 0]);
+    const comPos = [pelvisPos[0] + 0.02, pelvisPos[1] + 0.14, pelvisPos[2]];
+    const injFk = injuredSide === 'l' ? fkL : fkR;
+    const copPos = [Number(injFk.anklePos[0].toFixed(4)), 0, Number(injFk.anklePos[2].toFixed(4))];
+
+    return {
+      comPos,
+      copPos,
+      bodies: {
+        pelvis: { pos: pelvisPos, quat: [0, 0, 0, 1] },
+        torso: { pos: shiftY([0, pelvisY + anthro.pelvisH * 0.55, 0]), quat: qTorso },
+        thigh_l: { pos: shiftY(fkL.hipPos), quat: fkL.qThigh },
+        shank_l: { pos: shiftY(fkL.kneePos), quat: fkL.qShank },
+        foot_l: { pos: shiftY(fkL.anklePos), quat: fkL.qFoot },
+        thigh_r: { pos: shiftY(fkR.hipPos), quat: fkR.qThigh },
+        shank_r: { pos: shiftY(fkR.kneePos), quat: fkR.qShank },
+        foot_r: { pos: shiftY(fkR.anklePos), quat: fkR.qFoot }
+      }
+    };
+  };
+
   for (let step = 0; step <= totalSteps; step++) {
     const tReal = tStart + step * dt;
     const tRelIcMs = (tReal - tIC) * 1000;
+    const flightS = tRelIcMs < 0 ? Math.abs(tRelIcMs) / 1000 : 0;
+    const dropOffset = tRelIcMs < 0 ? 0.5 * GRAVITY * flightS * flightS + 1.8 * flightS : 0;
+    const fk = buildFkBodiesAndCom(tReal, dropOffset, false);
     const trg = sampleKinematicTargets(kinematics, tReal, degToRad);
 
     // Shimokochi (2012) impact pulse shape: URL lands faster (~36 ms) & taller (~5.0 BW) vs LFL (~65 ms, ~3.8 BW)
@@ -1065,47 +1212,6 @@ export function computeAnalyticalFallback(kinematics = {}, params = {}) {
       isImpactPhase: tRelIcMs >= 0
     });
 
-    // Approximate pelvis Y so lowest foot touches y = 0 at tIC
-    const flightS = tRelIcMs < 0 ? Math.abs(tRelIcMs) / 1000 : 0;
-    const dropOffset = tRelIcMs < 0 ? 0.5 * GRAVITY * flightS * flightS + 1.8 * flightS : 0;
-    const squatSink = tRelIcMs >= 0 ? 0.14 * Math.sin(Math.min(Math.PI / 2, tRelIcMs / 180)) : 0;
-    const pelvisY = Math.max(0.55, anthro.lThigh + anthro.lShank + anthro.hAnkle - squatSink + dropOffset - 0.04);
-
-    // Forward kinematics directly in Three.js Y-up space (+X anterior, +Y up, -Z left)
-    const buildSideFK = (side) => {
-      const sideSign = side === 'l' ? -1 : 1; // Left is -Z in Three.js
-      const hipPos = [0, pelvisY - 0.045, sideSign * anthro.hipHalfW];
-      const qHipFlex = qFromAxisAngle(0, 0, 1, trg[`hip_flex_${side}`]);
-      const qHipAdd = qFromAxisAngle(1, 0, 0, side === 'l' ? -trg[`hip_add_${side}`] : trg[`hip_add_${side}`]);
-      const qThigh = qMul(qHipFlex, qHipAdd);
-      const kneeOffset = rotateVec([0, -anthro.lThigh, 0], qThigh);
-      const kneePos = [hipPos[0] + kneeOffset[0], hipPos[1] + kneeOffset[1], hipPos[2] + kneeOffset[2]];
-
-      const qKneeFlex = qFromAxisAngle(0, 0, -1, trg[`knee_flex_${side}`]);
-      const qKneeValg = qFromAxisAngle(1, 0, 0, side === 'l' ? trg[`knee_valgus_${side}`] : -trg[`knee_valgus_${side}`]);
-      const qShank = qMul(qThigh, qMul(qKneeFlex, qKneeValg));
-      const ankleOffset = rotateVec([0, -anthro.lShank, 0], qShank);
-      const anklePos = [kneePos[0] + ankleOffset[0], kneePos[1] + ankleOffset[1], kneePos[2] + ankleOffset[2]];
-
-      const qAnkDf = qFromAxisAngle(0, 0, 1, trg[`ankle_df_${side}`]);
-      const qFoot = qMul(qShank, qAnkDf);
-
-      return { hipPos, qThigh, kneePos, qShank, anklePos, qFoot };
-    };
-
-    const fkL = buildSideFK('l');
-    const fkR = buildSideFK('r');
-    const lowestAnkleY = Math.min(fkL.anklePos[1], fkR.anklePos[1]);
-    const yShift = (anthro.hAnkle + dropOffset) - lowestAnkleY;
-
-    const shiftY = (p) => [Number(p[0].toFixed(4)), Number((p[1] + yShift).toFixed(4)), Number(p[2].toFixed(4))];
-    const qTorso = qMul(qFromAxisAngle(0, 0, -1, trg.lumbar_flex), qFromAxisAngle(1, 0, 0, trg.lumbar_lat));
-
-    const pelvisPos = shiftY([0, pelvisY, 0]);
-    const comPos = [pelvisPos[0] + 0.02, pelvisPos[1] + 0.14, pelvisPos[2]];
-    const injFk = injuredSide === 'l' ? fkL : fkR;
-    const copPos = [Number(injFk.anklePos[0].toFixed(4)), 0, Number(injFk.anklePos[2].toFixed(4))];
-
     const grfInjVec = [Number((apGrfBW * bwN).toFixed(1)), Number((vGrfBW * bwN).toFixed(1)), Number((-mlGrfBW * bwN).toFixed(1))];
     const zeroVec = [0, 0, 0];
 
@@ -1116,29 +1222,123 @@ export function computeAnalyticalFallback(kinematics = {}, params = {}) {
       apGRF_BW: Number(apGrfBW.toFixed(3)),
       mlGRF_BW: Number(mlGrfBW.toFixed(3)),
       ...kinetics,
-      comPos,
-      copPos,
-      bodies: {
-        pelvis: { pos: pelvisPos, quat: [0, 0, 0, 1] },
-        torso: { pos: shiftY([0, pelvisY + anthro.pelvisH * 0.55, 0]), quat: qTorso },
-        thigh_l: { pos: shiftY(fkL.hipPos), quat: fkL.qThigh },
-        shank_l: { pos: shiftY(fkL.kneePos), quat: fkL.qShank },
-        foot_l: { pos: shiftY(fkL.anklePos), quat: fkL.qFoot },
-        thigh_r: { pos: shiftY(fkR.hipPos), quat: fkR.qThigh },
-        shank_r: { pos: shiftY(fkR.kneePos), quat: fkR.qShank },
-        foot_r: { pos: shiftY(fkR.anklePos), quat: fkR.qFoot }
-      },
+      comPos: fk.comPos,
+      copPos: fk.copPos,
+      bodies: fk.bodies,
       grfVecL: injuredSide === 'l' ? grfInjVec : zeroVec,
       grfVecR: injuredSide === 'r' ? grfInjVec : zeroVec
     });
   }
 
-  return formatSimulationOutput('analytical-fallback', dt, rawSamples);
+  const fullPose3d = assembleFullPose3d({
+    kinematics,
+    rawSamples,
+    tIC,
+    tStart,
+    tEnd,
+    evalKinematicPose: (tRealQuery, liftM, modeTag) => {
+      const fk = buildFkBodiesAndCom(tRealQuery, Math.max(0, liftM), modeTag === 'post-fall-hold');
+      return {
+        tReal: Number(tRealQuery.toFixed(4)),
+        tRelIcMs: Number(((tRealQuery - tIC) * 1000).toFixed(1)),
+        bodies: fk.bodies,
+        grfVecL: [0, 0, 0],
+        grfVecR: [0, 0, 0],
+        com: fk.comPos,
+        cop: fk.copPos,
+        mode: modeTag
+      };
+    }
+  });
+  const contactWindowMs = [Number(((tStart - tIC) * 1000).toFixed(1)), Number(((tEnd - tIC) * 1000).toFixed(1))];
+
+  return formatSimulationOutput('analytical-fallback', dt, rawSamples, fullPose3d, contactWindowMs);
 }
 
 // ============================================================================
-// 8. CLEAN DOWNSAMPLING & OUTPUT PACKAGING
+// 8. FULL-DURATION POSE STITCHING, DOWNSAMPLING & OUTPUT PACKAGING
 // ============================================================================
+
+function assembleFullPose3d({ kinematics, rawSamples, tIC, tStart, tEnd, evalKinematicPose }) {
+  const dynIdxs = downsampleIndices(rawSamples.length, 75);
+  const dynPoses = dynIdxs.map((idx) => {
+    const s = rawSamples[idx];
+    return {
+      tReal: Number(s.tReal.toFixed(4)),
+      tRelIcMs: Number(s.tRelIcMs.toFixed(1)),
+      bodies: s.bodies,
+      grfVecL: s.grfVecL,
+      grfVecR: s.grfVecR,
+      com: s.comPos,
+      cop: s.copPos,
+      mode: 'mujoco-contact'
+    };
+  });
+
+  const tArr = kinematics?.tRealSec;
+  if (!Array.isArray(tArr) || tArr.length === 0 || typeof evalKinematicPose !== 'function') {
+    return dynPoses;
+  }
+
+  const dynStartPelvis = rawSamples[0]?.bodies?.pelvis?.pos || null;
+  const dynEndPelvis = rawSamples[rawSamples.length - 1]?.bodies?.pelvis?.pos || null;
+  const reliable = kinematics.trackingReliable;
+  const lifts = kinematics.ankleLiftM;
+  const n = tArr.length;
+
+  const icIdx = clamp(Number(kinematics?.events?.icIdx ?? 0), 0, n - 1);
+  let firstValidPreTime = tArr[icIdx];
+  for (let i = 0; i <= icIdx; i++) {
+    if (!reliable || reliable[i] !== false) {
+      firstValidPreTime = tArr[i];
+      break;
+    }
+  }
+
+  const outerPoses = [];
+  let lastValidTime = tArr[icIdx];
+  for (let i = 0; i < n; i++) {
+    const tReal = Number(tArr[i]);
+    const isOk = !reliable || reliable[i] !== false;
+    if (tReal >= tStart - 0.005 && tReal <= tEnd + 0.005) {
+      if (isOk) lastValidTime = tReal;
+      continue;
+    }
+
+    let queryTime = tReal;
+    let liftM = Number(lifts?.[i] ?? 0);
+    let modeTag = 'kinematic';
+
+    if (!isOk) {
+      if (tReal < tStart) {
+        queryTime = firstValidPreTime;
+      } else {
+        queryTime = lastValidTime;
+        liftM = 0;
+        modeTag = 'post-fall-hold';
+      }
+    } else {
+      lastValidTime = tReal;
+    }
+
+    let blendRef = null;
+    let blendWeight = 0;
+    if (tReal < tStart && tStart - tReal <= 0.09) {
+      blendRef = dynStartPelvis;
+      blendWeight = 1 - (tStart - tReal) / 0.09;
+    } else if (tReal > tEnd && tReal - tEnd <= 0.09) {
+      blendRef = dynEndPelvis;
+      blendWeight = 1 - (tReal - tEnd) / 0.09;
+    }
+
+    const pose = evalKinematicPose(queryTime, liftM, modeTag, blendRef, blendWeight);
+    pose.tReal = Number(tReal.toFixed(4));
+    pose.tRelIcMs = Number(((tReal - tIC) * 1000).toFixed(1));
+    outerPoses.push(pose);
+  }
+
+  return [...outerPoses, ...dynPoses].sort((a, b) => a.tReal - b.tReal);
+}
 
 function downsampleIndices(total, targetCount) {
   if (total <= targetCount) return Array.from({ length: total }, (_, i) => i);
@@ -1150,7 +1350,7 @@ function downsampleIndices(total, targetCount) {
   return idxs;
 }
 
-function formatSimulationOutput(engine, dtRaw, rawSamples) {
+function formatSimulationOutput(engine, dtRaw, rawSamples, fullPose3d = null, contactWindowMs = null) {
   const chartIdxs = downsampleIndices(rawSamples.length, 115);
   const poseIdxs = downsampleIndices(rawSamples.length, 85);
 
@@ -1197,18 +1397,21 @@ function formatSimulationOutput(engine, dtRaw, rawSamples) {
     copPos.push(s.copPos);
   }
 
-  const pose3d = poseIdxs.map((idx) => {
-    const s = rawSamples[idx];
-    return {
-      tReal: Number(s.tReal.toFixed(4)),
-      tRelIcMs: Number(s.tRelIcMs.toFixed(1)),
-      bodies: s.bodies,
-      grfVecL: s.grfVecL,
-      grfVecR: s.grfVecR,
-      com: s.comPos,
-      cop: s.copPos
-    };
-  });
+  const pose3d = Array.isArray(fullPose3d) && fullPose3d.length > 0
+    ? fullPose3d
+    : poseIdxs.map((idx) => {
+        const s = rawSamples[idx];
+        return {
+          tReal: Number(s.tReal.toFixed(4)),
+          tRelIcMs: Number(s.tRelIcMs.toFixed(1)),
+          bodies: s.bodies,
+          grfVecL: s.grfVecL,
+          grfVecR: s.grfVecR,
+          com: s.comPos,
+          cop: s.copPos,
+          mode: 'mujoco-contact'
+        };
+      });
 
   const dtReal = chartIdxs.length > 1
     ? Number(((timeReal[timeReal.length - 1] - timeReal[0]) / (chartIdxs.length - 1)).toFixed(5))
@@ -1231,6 +1434,7 @@ function formatSimulationOutput(engine, dtRaw, rawSamples) {
     ankleDfMoment_Nm,
     comPos,
     copPos,
-    pose3d
+    pose3d,
+    contactWindowMs: contactWindowMs || [tRelIcMs[0] ?? -150, tRelIcMs[tRelIcMs.length - 1] ?? 450]
   };
 }

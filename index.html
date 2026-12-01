@@ -347,74 +347,25 @@
         </div>
       </div>
 
-      <!-- Dual Viewports -->
-      <div class="studio-viewports">
-        <!-- Left: 2D Video + Pose Overlay -->
-        <div class="viewport-card">
-          <div class="viewport-header">
-            <div class="viewport-title">
-              <h3>2D Monocular Video &amp; 13-Keypoint Pose Overlay</h3>
-              <span id="hud-phase-pill" class="phase-pill phase-p0">P0 Pre-IC</span>
-            </div>
-            <div class="viewport-legend">
-              <span class="leg-dot leg-inj"></span>Injured Limb
-              <span class="leg-dot leg-opp"></span>Contralateral
-              <span class="leg-dot leg-bos"></span>COM&ndash;BOS
-            </div>
-          </div>
-          <div class="video-canvas-stage">
-            <video id="studio-video" playsinline muted crossorigin="anonymous" preload="auto" class="hidden-video"></video>
-            <canvas id="pose-overlay-canvas" width="960" height="540"></canvas>
-            <div class="overlay-hud">
-              <div class="hud-chip">Knee Flex: <strong id="hud-knee-flex">--&deg;</strong></div>
-              <div class="hud-chip">Valgus (&Delta;IC): <strong id="hud-knee-valgus">--&deg;</strong></div>
-              <div class="hud-chip">Trunk: <strong id="hud-trunk">--&deg;</strong></div>
-              <div class="hud-chip">t<sub>rel IC</sub>: <strong id="hud-t-rel">-- ms</strong></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Right: 3D MuJoCo Viewport -->
-        <div class="viewport-card">
-          <div class="viewport-header">
-            <div class="viewport-title">
-              <h3>3D MuJoCo Biomechanical Twin</h3>
-              <span id="three-surface-badge" class="mono-pill">FieldTurf</span>
-            </div>
-            <div class="camera-preset-group" role="group" aria-label="Camera Presets">
-              <button class="btn btn-xs btn-preset active" data-preset="follow" type="button">Follow</button>
-              <button class="btn btn-xs btn-preset" data-preset="sagittal" type="button">Sagittal</button>
-              <button class="btn btn-xs btn-preset" data-preset="frontal" type="button">Frontal</button>
-              <button class="btn btn-xs btn-preset" data-preset="axial" type="button">Axial</button>
-            </div>
-          </div>
-          <div id="three-viewport" class="three-stage"></div>
-          <div class="three-overlay-bar">
-            <label class="toggle-pill"><input id="ov-grf" type="checkbox" checked /> GRF Vectors</label>
-            <label class="toggle-pill"><input id="ov-bos" type="checkbox" checked /> COM&ndash;BOS Vector</label>
-            <label class="toggle-pill"><input id="ov-trail" type="checkbox" checked /> CoM Trail</label>
-            <label class="toggle-pill"><input id="ov-stress" type="checkbox" checked /> Joint Stress</label>
-            <button id="btn-reset-trail" class="btn btn-xs btn-ghost" type="button">Reset Trail</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Synchronized Playback & Manual IC Bar -->
+      <!-- Sticky Transport & Manual IC Bar (Positioned Above Viewports for Unobstructed Monitoring) -->
       <div class="playback-bar card">
         <div class="playback-controls">
           <button id="btn-play-pause" class="btn btn-primary btn-sm" type="button">&#9654; Play</button>
-          <button id="btn-step-prev" class="btn btn-secondary btn-sm" type="button" title="Step -1 Frame">&lsaquo; -1</button>
-          <button id="btn-step-next" class="btn btn-secondary btn-sm" type="button" title="Step +1 Frame">+1 &rsaquo;</button>
+          <button id="btn-step-prev" class="btn btn-secondary btn-sm" type="button" title="Step -1 Frame (Left Arrow)">&lsaquo; -1</button>
+          <button id="btn-step-next" class="btn btn-secondary btn-sm" type="button" title="Step +1 Frame (Right Arrow)">+1 &rsaquo;</button>
+          <button id="btn-jump-ic" class="btn btn-secondary btn-sm" type="button" title="Jump to Initial Contact (I)">Jump IC</button>
           <div class="speed-group" role="group" aria-label="Playback Speed">
             <button class="btn btn-xs btn-speed" data-speed="0.1" type="button">0.1&times;</button>
             <button class="btn btn-xs btn-speed active" data-speed="0.25" type="button">0.25&times;</button>
             <button class="btn btn-xs btn-speed" data-speed="0.5" type="button">0.5&times;</button>
             <button class="btn btn-xs btn-speed" data-speed="1.0" type="button">1.0&times;</button>
           </div>
+          <span class="shortcut-hint" title="Keyboard Shortcuts">Space &middot; &larr;/&rarr;</span>
         </div>
 
         <div class="scrubber-wrap">
           <div class="scrubber-track-box">
+            <div id="scrubber-window-band" class="scrubber-window-band" title="Active Landing Analysis Window"></div>
             <div id="marker-ic-pin" class="timeline-pin pin-ic" title="P1 Initial Contact (IC)">
               <span>P1 IC</span>
             </div>
@@ -435,6 +386,71 @@
           <span id="ic-frame-readout" class="mono-pill">IC: --</span>
           <button id="btn-ic-plus" class="btn btn-xs btn-secondary" type="button">+1</button>
           <button id="btn-ic-auto" class="btn btn-xs btn-ghost" type="button">Auto</button>
+        </div>
+      </div>
+
+      <!-- Dual Viewports -->
+      <div class="studio-viewports">
+        <!-- Left: 2D Video + Pose Overlay -->
+        <div class="viewport-card">
+          <div class="viewport-header">
+            <div class="viewport-title">
+              <h3>2D Monocular Video &amp; Pose</h3>
+              <span id="hud-phase-pill" class="phase-pill phase-p0">P0 Pre-IC</span>
+              <span id="hud-overlay-status" class="mono-pill">Overlay Active</span>
+            </div>
+            <div class="viewport-legend">
+              <span class="leg-dot leg-inj"></span>Injured
+              <span class="leg-dot leg-opp"></span>Contra
+              <span class="leg-dot leg-bos"></span>COM&ndash;BOS
+            </div>
+          </div>
+          <div class="video-canvas-stage">
+            <video id="studio-video" playsinline muted crossorigin="anonymous" preload="auto" class="hidden-video"></video>
+            <canvas id="pose-overlay-canvas" width="960" height="540"></canvas>
+          </div>
+          <div class="video-telemetry-bar">
+            <div class="hud-inline-group">
+              <span class="hud-chip-inline">Flex: <strong id="hud-knee-flex">--&deg;</strong></span>
+              <span class="hud-chip-inline">Valgus (&Delta;IC): <strong id="hud-knee-valgus">--&deg;</strong></span>
+              <span class="hud-chip-inline">Trunk: <strong id="hud-trunk">--&deg;</strong></span>
+              <span class="hud-chip-inline">COM/L<sub>fem</sub>: <strong id="hud-com-bos">--</strong></span>
+              <span class="hud-chip-inline">t<sub>rel</sub>: <strong id="hud-t-rel">-- ms</strong></span>
+            </div>
+            <div class="overlay-control-group">
+              <select id="pose-overlay-mode" class="overlay-select" aria-label="2D Pose Overlay Mode">
+                <option value="window" selected>Overlay: Analysis Window</option>
+                <option value="valid">Overlay: All Valid Frames</option>
+                <option value="off">Overlay: Off (Clean Video)</option>
+              </select>
+              <label class="toggle-pill"><input id="ov-roi-box" type="checkbox" /> ROI Box</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: 3D MuJoCo Viewport -->
+        <div class="viewport-card">
+          <div class="viewport-header">
+            <div class="viewport-title">
+              <h3>3D MuJoCo Biomechanical Twin</h3>
+              <span id="three-surface-badge" class="mono-pill">FieldTurf</span>
+              <span id="three-sync-badge" class="mono-pill">Full-Clip Sync</span>
+            </div>
+            <div class="camera-preset-group" role="group" aria-label="Camera Presets">
+              <button class="btn btn-xs btn-preset active" data-preset="follow" type="button">Follow</button>
+              <button class="btn btn-xs btn-preset" data-preset="sagittal" type="button">Sagittal</button>
+              <button class="btn btn-xs btn-preset" data-preset="frontal" type="button">Frontal</button>
+              <button class="btn btn-xs btn-preset" data-preset="axial" type="button">Axial</button>
+            </div>
+          </div>
+          <div id="three-viewport" class="three-stage"></div>
+          <div class="three-overlay-bar">
+            <label class="toggle-pill"><input id="ov-grf" type="checkbox" checked /> GRF Vectors</label>
+            <label class="toggle-pill"><input id="ov-bos" type="checkbox" checked /> COM&ndash;BOS Vector</label>
+            <label class="toggle-pill"><input id="ov-trail" type="checkbox" checked /> CoM Trail</label>
+            <label class="toggle-pill"><input id="ov-stress" type="checkbox" checked /> Joint Stress</label>
+            <button id="btn-reset-trail" class="btn btn-xs btn-ghost" type="button">Reset Trail</button>
+          </div>
         </div>
       </div>
 

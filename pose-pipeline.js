@@ -1190,6 +1190,22 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       footEversionEstDeg: inj.footEversionEstDeg,
       comBosNorm,
       _distalVis: Math.min(visSeries[injAnkleIdx][i], visSeries[injHeelIdx][i], visSeries[injToeIdx][i]),
+      _coreVis:
+        (visSeries[1][i] +
+          visSeries[2][i] +
+          visSeries[3][i] +
+          visSeries[4][i] +
+          visSeries[5][i] +
+          visSeries[6][i] +
+          visSeries[7][i] +
+          visSeries[8][i]) /
+        8,
+      _hipMinVis: Math.min(visSeries[3][i], visSeries[4][i]),
+      _hasRawLm: Array.isArray(frames[i]?.lm2d) && frames[i].lm2d.length >= LANDMARK_NAMES.length,
+      _pelvisX2: pelvisMid2[0],
+      _pelvisY2: pelvisMid2[1],
+      _torsoDy2: pelvisMid2[1] - shoulderMid2[1],
+      _minFootY2: Math.max(p2[LM_IDX.l_ankle][1], p2[LM_IDX.r_ankle][1]),
       _pelvisUp2: -pelvisMid2[1],
       _ankleUp2: -p2[injAnkleIdx][1],
       _heelY2: p2[injHeelIdx][1],
@@ -1352,10 +1368,145 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
       : `Flight time ${tAirReal.toFixed(3)} s implies implausible ${jumpHeightM.toFixed(2)} m jump height — verify slowMoFactor (suggested ~${suggestedSlowMoFactor}x).`,
   };
 
-  // Strip private scratch fields before returning
-  const cleanFrames = perFrame.map((fr) => {
-    const { _distalVis, _pelvisUp2, _ankleUp2, _heelY2, _toeY2, _ankleY2, _kneeY2, ...rest } = fr;
-    return rest;
+  // -------------------------------------------------------------------------
+  // IC-Anchored Tracking Reliability Guard, Analysis Window & Jump Elevation
+  // -------------------------------------------------------------------------
+  const icTorsoH = Math.max(0.06, perFrame[icIdx]._torsoDy2);
+  const icFloorY = perFrame[icIdx]._minFootY2;
+  const trackingReliable = new Array(n).fill(true);
+  const suppressReason = new Array(n).fill(null);
+
+  const isFramePoseSane = (idx, refIdx, allowFallCheck) => {
+    const fr = perFrame[idx];
+    if (!fr._hasRawLm || fr._coreVis < 0.50 || fr._hipMinVis < 0.35) {
+      return 'low_confidence';
+    }
+    const refFr = perFrame[refIdx];
+    const stepGap = Math.max(1, Math.min(3, Math.abs(idx - refIdx)));
+    const pelvisJump = Math.hypot(fr._pelvisX2 - refFr._pelvisX2, fr._pelvisY2 - refFr._pelvisY2);
+    if (pelvisJump > 0.085 * stepGap) {
+      return 'player_jump';
+    }
+    if (allowFallCheck) {
+      const postIcReal = (times[idx] - times[icIdx]) * slowMoFactor;
+      if (postIcReal > 0.12) {
+        if (fr._torsoDy2 < 0.42 * icTorsoH || fr._pelvisY2 > icFloorY - 0.30 * icTorsoH) {
+          return 'fallen';
+        }
+      }
+    }
+    return null;
+  };
+
+  // Anchor at IC (keep IC reliable unless completely missing)
+  if (!perFrame[icIdx]._hasRawLm && perFrame[icIdx]._coreVis < 0.35) {
+    trackingReliable[icIdx] = false;
+    suppressReason[icIdx] = 'low_confidence';
+  }
+
+  // Backward pass from IC -> 0 (guards pre-jump player swaps & missing detections)
+  let lastValidBack = icIdx;
+  for (let i = icIdx - 1; i >= 0; i--) {
+    const reason = isFramePoseSane(i, lastValidBack, false);
+    if (reason) {
+      trackingReliable[i] = false;
+      suppressReason[i] = reason;
+    } else {
+      lastValidBack = i;
+    }
+  }
+
+  // Forward pass from IC -> n - 1 (latches post-fall collapse & player swaps)
+  let lastValidFwd = icIdx;
+  let fallenAfterIc = false;
+  let fallenStartIdx = null;
+  for (let i = icIdx + 1; i < n; i++) {
+    if (fallenAfterIc) {
+      trackingReliable[i] = false;
+      suppressReason[i] = 'fallen';
+      continue;
+    }
+    const reason = isFramePoseSane(i, lastValidFwd, true);
+    if (reason === 'fallen') {
+      fallenAfterIc = true;
+      fallenStartIdx = i;
+      trackingReliable[i] = false;
+      suppressReason[i] = 'fallen';
+    } else if (reason) {
+      trackingReliable[i] = false;
+      suppressReason[i] = reason;
+    } else {
+      lastValidFwd = i;
+    }
+  }
+
+  // Active Analysis Window centered on jump takeoff -> apex -> IC -> collapse
+  const overlayStartIdx = Math.max(
+    0,
+    Math.min(takeoffIdx, apexIdx - Math.round(0.25 * fsVideo), icIdx - Math.round(0.75 * fsVideo))
+  );
+  const rawOverlayEnd = Math.min(
+    n - 1,
+    Math.max(collapseIdx + Math.round(0.25 * fsVideo), icIdx + Math.round(0.55 * fsVideo))
+  );
+  const overlayEndIdx =
+    fallenStartIdx != null ? Math.min(rawOverlayEnd, Math.max(icIdx + 2, fallenStartIdx - 1)) : rawOverlayEnd;
+
+  const inAnalysisWindow = new Array(n).fill(false);
+  for (let i = 0; i < n; i++) {
+    inAnalysisWindow[i] = i >= overlayStartIdx && i <= overlayEndIdx;
+    if (trackingReliable[i] && !inAnalysisWindow[i]) {
+      suppressReason[i] = i < overlayStartIdx ? 'pre_jump' : 'post_window';
+    }
+  }
+
+  // Calibrated vertical foot lift above IC floor plane (m) across entire video
+  const metersPerNormY = 0.44 / Math.max(0.06, medFemur2d);
+  const rawLiftArr = new Array(n).fill(0);
+  let holdLift = 0;
+  for (let i = 0; i < n; i++) {
+    if (trackingReliable[i]) {
+      const lift = clamp((icFloorY - perFrame[i]._minFootY2) * metersPerNormY, 0, 0.90);
+      rawLiftArr[i] = lift;
+      holdLift = lift;
+    } else {
+      holdLift *= 0.85;
+      rawLiftArr[i] = holdLift;
+    }
+  }
+  const ankleLiftM = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const im1 = Math.max(0, i - 1);
+    const ip1 = Math.min(n - 1, i + 1);
+    ankleLiftM[i] = Number((0.25 * rawLiftArr[im1] + 0.50 * rawLiftArr[i] + 0.25 * rawLiftArr[ip1]).toFixed(4));
+  }
+
+  // Strip private scratch fields and attach window/reliability metadata
+  const cleanFrames = perFrame.map((fr, idx) => {
+    const {
+      _distalVis,
+      _coreVis,
+      _hipMinVis,
+      _hasRawLm,
+      _pelvisX2,
+      _pelvisY2,
+      _torsoDy2,
+      _minFootY2,
+      _pelvisUp2,
+      _ankleUp2,
+      _heelY2,
+      _toeY2,
+      _ankleY2,
+      _kneeY2,
+      ...rest
+    } = fr;
+    return {
+      ...rest,
+      inAnalysisWindow: inAnalysisWindow[idx],
+      trackingReliable: trackingReliable[idx],
+      suppressReason: suppressReason[idx],
+      ankleLiftM: ankleLiftM[idx],
+    };
   });
 
   // Compute P1, P2, P3 kinematic summary metrics
@@ -1402,12 +1553,19 @@ export function computeBiomechanicalKinematics(frames, config = {}) {
     ankleInvR: cleanFrames.map((f) => (!isLeftInj ? -f.footEversionEstDeg : 0)),
     ankleRotL: cleanFrames.map((f) => (isLeftInj ? -f.footExternalRotEstDeg : 0)),
     ankleRotR: cleanFrames.map((f) => (!isLeftInj ? -f.footExternalRotEstDeg : 0)),
+    trackingReliable,
+    inAnalysisWindow,
+    ankleLiftM,
     events: {
       apexIdx,
       icIdx,
       p2EndIdx,
       collapseIdx,
       peakValgusIdx,
+      takeoffIdx,
+      overlayStartIdx,
+      overlayEndIdx,
+      fallenStartIdx,
       heelStrikeAtIc,
       icTimeSec: cleanFrames[icIdx].t,
       icTimeRealSec: cleanFrames[icIdx].tReal,
